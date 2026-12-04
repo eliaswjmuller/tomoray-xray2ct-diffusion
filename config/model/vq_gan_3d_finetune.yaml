@@ -1,46 +1,30 @@
-# Fine-tune config: initialize from a pretrained VQGAN and adapt to new data.
-# Same architecture as vq_gan_3d_brain (weights loaded via finetune_from),
-# lower LR, discriminator active from step 0 (both G and D are already trained).
 seed: 1
-batch_size: 4
+batch_size: 4               # per GPU
 num_workers: 8
-name: vq_gan_3d
-gpus: 3                     # DDP device count (>1 uses DDP)
-accumulate_grad_batches: 1
-default_root_dir: /home/user/Desktop/tomoray/vqgan_runs
-default_root_dir_postfix: ''
-resume_from_checkpoint:     # leave null; fine-tuning uses finetune_from (weights only)
-finetune_from: ???            # RSNA pretrain with the same bottleneck (vq_gan_3d_brain)
-max_steps: -1
-max_epochs: 100            # x 333 batches (replay epoch_samples 4000 / 12) > warmup + decay
+gpus: 3                     # DDP device count
+default_root_dir: ${paths.vqgan_runs}
+resume_from_checkpoint:
+finetune_from: ???          # pretrained ckpt
+max_epochs: 100
 precision: bf16-mixed
 gradient_clip_val: 1.0
-save_every_n_steps: 4000      # global steps (2 per batch): a periodic ckpt every 2000 batches
+save_every_n_steps: 4000    # global steps, 2 per batch
 check_val_every_n_epoch: 1
 
-bottleneck: continuous      # continuous | fsq | vq (vq = checkpoints before 2026-10)
-latent_noise: 0.1           # continuous: decoder sees + U(0, this) x latent std noise
-fsq_levels: [15, 15, 15, 15, 15, 15, 15, 15]   # fsq: odd grid levels, one per channel
+latent_noise: 0.1           # training noise on the latent, x latent std
 embedding_dim: 8
-n_codes: 4096               # vq only (and restart_thres, no_random_restart)
 n_hiddens: 16
-lr: 1e-5                    # lower than pretrain (3e-5) to adapt without forgetting
-lr_warmup_steps: 500        # batches; Adam restarts cold from finetune_from
-lr_decay_steps: 30000       # batches of cosine decay after warmup, to lr_min_ratio x lr
+lr: 1e-5
+lr_warmup_steps: 500        # batches
+lr_decay_steps: 30000       # batches, cosine to lr_min_ratio x lr
 lr_min_ratio: 0.1
 downsample: [2, 2, 2]
 disc_channels: 64
 disc_layers: 3
-discriminator_iter_start: 0    # GAN on from the start (discriminator is pretrained)
-disc_loss_type: hinge
+discriminator_iter_start: 0
 image_gan_weight: 1.0
 video_gan_weight: 1.0
 l1_weight: 4.0
 gan_feat_weight: 4.0
 perceptual_weight: 1.0
-i3d_feat: False
-restart_thres: 1.0
-no_random_restart: False
-norm_type: group
-padding_type: replicate
 num_groups: 8

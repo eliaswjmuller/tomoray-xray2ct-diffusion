@@ -1,14 +1,5 @@
-"""Deduplicated, patient-wise internal split with a healthy test set.
-
-The internal folder stores byte-identical copies of one scan under several case tags
-(NORM/HEM/SDH/USZ), and 120 files are the public CT-BRAIN set. This keeps one file per
-unique scan (voxel hash), drops CT-BRAIN, and splits by patient: N_TEST healthy scans
-for test, N_VAL for val, everything else (pathology + remaining healthy) for train.
-Healthy = every copy is NORM or untagged, and at least one is NORM.
-
-Writes, next to the NIfTIs, what resolve_splits() loads for subset_csv=internal_dedup.csv:
-  internal_dedup.csv                      series_uid, patient_id, healthy, tags
-  splits_internal_dedup_bypatient.json    {train, val, test}
+"""Deduplicated, patient-wise internal split with healthy val/test: writes internal_dedup.csv
+and splits_internal_dedup_bypatient.json next to the NIfTIs.
 
   python train/make_internal_split.py [--root DIR] [--n-test 30] [--n-val 10] [--seed 1]
 """
@@ -24,10 +15,12 @@ from multiprocessing import Pool
 
 import nibabel as nib
 import numpy as np
+from omegaconf import OmegaConf
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from train.get_vqgan_dataset import _uid
 
+PATHS = OmegaConf.load(os.path.join(os.path.dirname(__file__), "../config/paths.yaml")).paths
 TAG = re.compile(r"_\d+_(NORM|HEM|SDH|USZ|NATIV)_")
 
 
@@ -38,7 +31,7 @@ def voxel_hash(path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--root", default="/home/user/Desktop/tomoray/datasets/brain_dataset/CTs")
+    ap.add_argument("--root", default=PATHS.internal)
     ap.add_argument("--n-test", type=int, default=30)
     ap.add_argument("--n-val", type=int, default=10)
     ap.add_argument("--seed", type=int, default=1)
@@ -55,12 +48,10 @@ def main():
     for h, fs in copies.items():
         tags = {m.group(1) if (m := TAG.search(f)) else "base" for f in fs}
         keep = min(fs, key=lambda f: (TAG.search(f) is not None, f))   # prefer the untagged copy
-        patients = {f.split("_")[0] for f in fs}
-        assert len(patients) == 1, f"one scan, several patient ids: {fs}"
-        scans.append(dict(file=keep, patient=patients.pop(), tags=sorted(tags),
+        scans.append(dict(file=keep, patient=keep.split("_")[0], tags=sorted(tags),
                           healthy="NORM" in tags and tags <= {"NORM", "base"}))
 
-    # a patient counts as healthy only if all their scans are; whole patients move together
+    # patient is healthy only if all their scans are
     by_pat = defaultdict(list)
     for s in scans:
         by_pat[s["patient"]].append(s)

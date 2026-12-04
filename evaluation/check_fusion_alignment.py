@@ -1,10 +1,6 @@
-"""Does Fusion sample each latent voxel where diffDRR projects it?
-
-Renders single latent-voxel markers through the real DRR renderer and compares each
-blob's centroid with Fusion's sampling grid. Run after touching the geometry, the
-renderer or the diffDRR version. ~10 s.
-
-python evaluation/check_fusion_alignment.py [brain|spine]
+"""Does Fusion sample each latent voxel where diffDRR projects it? Compares rendered
+single-voxel marker centroids with Fusion's sampling grid. ~10 s.
+python evaluation/check_fusion_alignment.py
 """
 import os
 import sys
@@ -17,27 +13,19 @@ from data.generate_drr_brain import render_views
 from features_fusion.cone_geometry import view_angles
 from features_fusion.fusion import Fusion
 
-# box: render volume the target sits centred in (spine casts through the whole body)
-PRESETS = {
-    "brain": dict(ct_mm=2.0, shape=(96, 128, 128), box=(96, 128, 128), sdd=1000.0, sid=500.0, delx=3.0),
-    "spine": dict(ct_mm=1.5, shape=(128, 128, 128), box=(256, 432, 432), sdd=1200.0, sid=700.0, delx=2.0),
-}
-P = PRESETS[sys.argv[1] if len(sys.argv) > 1 else "brain"]
-DET, CT_MM = 256, P["ct_mm"]
+DET, CT_MM = 256, 2.0
+SDD, SID, DELX = 1000.0, 500.0, 3.0
 dev = "cuda" if torch.cuda.is_available() else "cpu"
 angles = view_angles(5, 120.0, 0.0, True)
-latent = tuple(s // 2 for s in P["shape"])
-grid = Fusion(volume_shape=latent, vol_spacing=2 * CT_MM, n_features=1, det_h=DET, det_w=DET,
-              sdd=P["sdd"], sid=P["sid"], delx=P["delx"],
+grid = Fusion(volume_shape=(48, 64, 64), vol_spacing=2 * CT_MM, n_features=1, det_h=DET, det_w=DET,
+              sdd=SDD, sid=SID, delx=DELX,
               render_spacing=CT_MM)._get_grid("cpu")[0]               # (V, D, H, W, 2)
-off = [(b - s) // 2 for b, s in zip(P["box"], P["shape"])]
 
 errs = []
 for d, h, w in [(24, 32, 32), (10, 20, 45), (30, 50, 12), (40, 10, 55), (5, 60, 30)]:
-    vol = torch.zeros(*P["box"])
-    z, y, x = off[0] + 2 * d, off[1] + 2 * h, off[2] + 2 * w
-    vol[z:z + 2, y:y + 2, x:x + 2] = 1.0                              # exactly latent voxel (d,h,w)
-    projs, _, _ = render_views(vol, CT_MM, angles, P["sdd"], P["sid"], DET, P["delx"], dev)
+    vol = torch.zeros(96, 128, 128)
+    vol[2 * d:2 * d + 2, 2 * h:2 * h + 2, 2 * w:2 * w + 2] = 1.0      # exactly latent voxel (d,h,w)
+    projs, _, _ = render_views(vol, CT_MM, angles, SDD, SID, DET, DELX, dev)
     for v, p in enumerate(projs):
         r, c = np.nonzero(p > 0.1 * p.max())
         wt = p[r, c]

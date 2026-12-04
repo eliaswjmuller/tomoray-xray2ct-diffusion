@@ -1,30 +1,10 @@
 name: brain_drr
-# Cone-beam DRR pickles from data/generate_drr_brain.py (each folder has splits.json).
-# RSNA clean+tilt + internal, patient-safe splits, concatenated.
-# Target window [0,100], views 0-120 deg (re-rendered for the 2026-10 retarget; the
-# [0,80] / 0-144 deg sets are *_w0_80). Render window stays wide at [-300,1000] so
-# bone still attenuates. Head holder removed, matching how the VQGAN was trained.
-folders:
-  - /home/user/Desktop/tomoray/datasets/drr_brain/rsna_tilt_w0_100_a0_120
-  - /home/user/Desktop/tomoray/datasets/drr_brain/internal_w0_100_a0_120
+folders:                    # pickles from data/generate_drr_brain.py
+  - ${paths.drr}/rsna_tilt_w0_100_a0_120
+  - ${paths.drr}/internal_w0_100_a0_120
 
-# authoritative value is recorded in each pickle's geometry.hu_window;
-# these are the expected values, verified at load time
-hu_min: 0
-hu_max: 100
-
-# Share of drawn training samples per cohort. Unlisted cohorts split the remainder in
-# proportion to their size. Uniform sampling would give internal 3.1% (436 of 14174),
-# but internal is the target domain and RSNA is the augmentation.
-# Kept modest: the DRR loader does no augmentation, so a high share just replays the
-# same 436 volumes and invites memorisation.
-# DRR folder basenames: this key must follow it
-sample_shares:
+sample_shares:              # share of training draws, by folder basename
   internal_w0_100_a0_120: 0.12
 
-# Share of a cohort's own draws that are pathological (labels.json), cohort share
-# unchanged. The test is healthy-only, so total pathology is capped at ~30% of draws:
-# internal stays natural (147/156 pathological -- capping it would replay its 9 healthy
-# scans), RSNA ICH+/unlabelled goes from ~40% to 21%: 0.88 x 0.21 + 0.12 x 0.94 = 0.30.
-pathology_fraction:
+pathology_fraction:         # pathological share of a cohort's draws
   rsna_tilt_w0_100_a0_120: 0.21

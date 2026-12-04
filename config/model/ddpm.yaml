@@ -1,71 +1,43 @@
 name: diffusion_brain_w0_100_cond_5view_a0_120_3d_dim128
-diffusion: GaussianDiffusion
-denoising_fn: Unet3D
 
+vqgan_ckpt: ${paths.vqgan_runs}/internal_w0_100_cont_replay__sp128x128x96/checkpoints/best-91-61272-0.0230.ckpt
 
-# Continuous AE at [0,100]: RSNA pretrain best-195 -> internal fine-tune with 50% RSNA
-# replay, best-91. Internal TEST core MAE 1.36 HU, slope 0.987, sigma 1.97; RSNA 0.53.
-vqgan_ckpt: /home/user/Desktop/tomoray/vqgan_runs/internal_w0_100_cont_replay__sp128x128x96/checkpoints/best-91-61272-0.0230.ckpt
-
-seed: 1
-
-# Latent = 8 x 48 x 64 x 64 (f,h,w) from 96x128x128 input, downsample [2,2,2].
-diffusion_img_size: 64      # h = w
-diffusion_depth_size: 48    # f (non-cubic)
+diffusion_img_size: 64      # latent h = w
+diffusion_depth_size: 48    # latent depth
 diffusion_num_channels: 8
 
-# Latent standardization -> x0 ~ N(0,1), per channel. Tied to vqgan_ckpt above;
-# re-measure if it changes (train/measure_latent_stats.py, 48 vols of the DRR set).
-# Channel stds spread 1.95x and means -0.76..+1.40, so one scalar would not centre them.
-latent_mean: [-0.7633, 0.3578, 1.2577, -0.5243, -0.1298, -0.3415, 1.3985, 1.1494]
+latent_mean: [-0.7633, 0.3578, 1.2577, -0.5243, -0.1298, -0.3415, 1.3985, 1.1494]   # per channel, tied to vqgan_ckpt
 latent_std: [1.9163, 2.2158, 3.0608, 1.9387, 1.5708, 1.8912, 1.6717, 2.6402]
 
-# Cone-beam geometry for Fusion. MUST match data/generate_drr_brain.py.
-fusion:
+fusion:                     # must match data/generate_drr_brain.py
   num_views: 5
   total_deg: 120.0
   start_deg: 0.0
-  endpoint: true            # -> [0,30,60,90,120] deg, medical requirement (was 0-144)
+  endpoint: true            # -> [0,30,60,90,120] deg
   sdd: 1000.0
   sid: 500.0
   det: 256
   delx: 3.0
-  vol_spacing: 4.0          # latent voxel mm (2x the 2mm CT)
-  render_spacing: 2.0       # CT voxel mm the DRRs were rendered at (--vol-spacing)
-  n_features: 128           # per view
-  aggregate: concat         # mean -> 128 cond channels; concat -> 5 x 128 = 640
-  supersample: 2            # 2^3 samples per 4 mm voxel (~2 mm); 1 = centre only
-  fp32: true                # Fusion outside bf16 autocast
+  vol_spacing: 4.0          # latent voxel mm
+  render_spacing: 2.0       # CT voxel mm of the DRRs
+  n_features: 128           # per view, views concatenated
+  supersample: 2            # sub-voxel samples per axis
 
-dim: 128                    # full_3d + cond_inject: 390M params; was dim 192 / 298M pseudo-3D
+dim: 128
 dim_mults: [1, 2, 4, 8]
-full_3d: true               # 3x3x3 convs, depth 48->24->12->6, 3D attention at the bottleneck
-cond_inject: true           # F into every U-Net resolution via zero-init projections
 
-
-batch_size: 2               # per GPU; the ~3 OOM limit was dim192 pseudo-3D -- re-measure
-train_lr: 1e-4              # was 3e-4; grads are now 3x larger (accum double-divide fixed)
-train_num_steps: 100000   # plan says ~80k (flat from 70k; 70k->150k moved val 0.0018);
-                          # 100k leaves headroom, and it can be stopped early
-gradient_accumulate_every: 3   # eff. batch = 2 x 3 GPUs x 3 = 18
-max_grad_norm: 1.0          # unclipped grads blew the run up to NaN at ~step 8k
+batch_size: 2               # per GPU
+train_lr: 1e-4
+train_num_steps: 100000
+gradient_accumulate_every: 3
+max_grad_norm: 1.0
 ema_decay: 0.995
-amp: True                   # bf16 on Blackwell
-
 
 timesteps: 1000
 sampling_timesteps: 250
-loss_type: l2
-objective: pred_noise
-cond_scale: 2.0            # brain-HU optimum (n=12, flat 1.0-2.0); 3.0 wins only on
-                           # re-projection/global MAE, which favour over-guidance
+cond_scale: 2.0
 
-
-results_folder: '/home/user/Desktop/tomoray/ddpm_runs'   # adjacent to vqgan_runs
-results_folder_postfix: 'diffusion_experiment'
-load_milestone: -1 
+results_folder: ${paths.ddpm_runs}
 save_and_sample_every: 1000
 
 num_workers: 10
-gpus: 0
-logger: tensorboard

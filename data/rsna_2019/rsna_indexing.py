@@ -1,24 +1,6 @@
-"""
-RSNA 2019 DICOM indexer — Step 1 of the rsna_2019 pipeline.
+"""RSNA 2019 step 1: index DICOM headers (.dcm / .dcm.gz) into a per-slice CSV, resumable.
 
-Walks --dcm_dir, reads headers (no pixels), appends per-slice rows to
---output_csv (see COLUMNS for the schema). Resumable: re-runs skip
-filenames already in the CSV. Files may be .dcm or .dcm.gz; the CSV
-always stores the .dcm name, so step 2 works on selectively
-decompressed series without re-indexing.
-
-Many captured fields (scan/pixel/window) are unused by the current DRR
-pipeline but kept because re-indexing 750k files is expensive. The
-RSNA anonymizer strips DSD/DSO, SliceThickness, KVP, ConvolutionKernel
-etc., so those are best-effort NaN. The DRR geometry therefore sets
-sdd/sid explicitly per experiment (see data/generate_drr_brain.py and
-features_fusion/cone_geometry.py) rather than reading them from headers.
-
-Labels: --labels_csv defaults to 'auto' (searches --dcm_dir and parent
-for stage_{2,1}_train.csv) and joins to a sibling _labeled.csv so the
-indexer CSV stays pristine for resume. 'none' to disable.
-
-Step 2 = rsna_volumetric_reconstruction.py.
+  python data/rsna_2019/rsna_indexing.py --dcm_dir <stage_2_train> --output_csv <csv> [--labels_csv auto|none|<csv>]
 """
 
 import argparse
@@ -27,7 +9,6 @@ import os
 import warnings
 from multiprocessing import Pool
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -35,7 +16,7 @@ import pydicom
 from tqdm import tqdm
 
 
-# this just silences per-worker pydicom warnings (since we technically violate DICOM UI VR - can be safely ignored)
+# RSNA UIDs violate the DICOM UI VR
 warnings.filterwarnings(
     "ignore",
     message="Invalid value for VR UI",
@@ -43,7 +24,6 @@ warnings.filterwarnings(
     module="pydicom.valuerep",
 )
 
-# as provided in RSNA
 HEMORRHAGE_SUBTYPES = (
     "epidural",
     "intraparenchymal",
@@ -53,7 +33,6 @@ HEMORRHAGE_SUBTYPES = (
     "any"
 )
 
-# final cols in the output
 COLUMNS = [
     # identity
     "filename", "sop_uid", "study_uid", "series_uid", "patient_id",
@@ -72,12 +51,13 @@ COLUMNS = [
     "manufacturer", "manufacturer_model_name", "kvp",
     "xray_tube_current", "exposure", "convolution_kernel",
     "body_part_examined",
-    # status (NaN on success, error string on failure)
+    # NaN on success, error string on failure
     "error",
 ]
 
-# trivial get_or_none dicom tag accessor (plus idx + cast)
+
 def _g(ds, name, cast=None, idx=None):
+    """DICOM tag value, or None when missing / empty / not castable."""
     if name not in ds:
         return None
     val = ds.data_element(name).value
@@ -96,11 +76,10 @@ def _g(ds, name, cast=None, idx=None):
     return val
 
 
-# simple take first (multivalue) or as-is helper again with optional cast
 def _first(val, cast=None):
+    """First element of a multi-value tag (or the value itself), optionally cast."""
     if val is None:
         return None
-    # multivalue proxy
     if hasattr(val, "__iter__") and not isinstance(val, (str, bytes)):
         try:
             v = val[0]
@@ -115,33 +94,27 @@ def _first(val, cast=None):
             return None
     return v
 
-# meta-data extension so we can potentially reconstruct (re)align the axes later
-# (e.g. bicubic interpolation)
+
 def gantry_tilt_deg_from_iop(iop):
     """Angle between the slice normal and +Z, in degrees."""
     if iop is None or len(iop) != 6:
         return None
-    try:
-        row = np.array(iop[:3])
-        col = np.array(iop[3:])
-        normal = np.cross(row, col)
-        n_norm = np.linalg.norm(normal)
-        if n_norm < 1e-9: # approximately aligned
-            return None
-        normal = normal / n_norm
-        cos_z = float(np.clip(abs(normal[2]), -1.0, 1.0)) #'abs(normal[2])' to treat -1 as 0 deg (not 180)
-        return float(np.degrees(np.arccos(cos_z)))
-    except Exception:
+    normal = np.cross(np.array(iop[:3]), np.array(iop[3:]))
+    n_norm = np.linalg.norm(normal)
+    if n_norm < 1e-9:
         return None
+    normal = normal / n_norm
+    cos_z = float(np.clip(abs(normal[2]), -1.0, 1.0))
+    return float(np.degrees(np.arccos(cos_z)))
 
 
 def _row_from_ds(ds, filename):
-    iop = _g(ds, "ImageOrientationPatient") # slice orientation/ direction
+    iop = _g(ds, "ImageOrientationPatient")
     iop_vals = (
         [float(v) for v in iop] if (iop is not None and len(iop) == 6) else [None] * 6
     )
 
-    ipp = _g(ds, "ImagePositionPatient") # slice position/ localization
+    ipp = _g(ds, "ImagePositionPatient")
     if ipp is not None and len(ipp) == 3:
         ipp_x, ipp_y, ipp_z = float(ipp[0]), float(ipp[1]), float(ipp[2])
     else:
@@ -186,19 +159,12 @@ def _row_from_ds(ds, filename):
 
 
 def _canonical_name(path: Path) -> str:
-    """Filename as stored in the CSV: the .dcm name, with a trailing .gz
-    stripped. Keeps the index valid for step 2 after selective gunzip."""
+    """Filename as stored in the CSV: the .dcm name without a trailing .gz."""
     return path.name[:-3] if path.name.endswith(".gz") else path.name
 
 
 def extract_metadata(dcm_path):
-    """Entry point. Returns a dict with COLUMNS as keys.
-
-    Accepts plain .dcm or gzipped .dcm.gz (header-only read, so the gzip
-    overhead is negligible). On failure, returns a row with all fields NaN
-    except ``filename`` and ``error``. Never raises to ensure the pool
-    continues.
-    """
+    """One CSV row for a file; an unreadable file gives a row with only filename and error."""
     try:
         if dcm_path.suffix == ".gz":
             with gzip.open(dcm_path, "rb") as f:
@@ -207,33 +173,15 @@ def extract_metadata(dcm_path):
             ds = pydicom.dcmread(str(dcm_path), stop_before_pixels=True)
         return _row_from_ds(ds, _canonical_name(dcm_path))
     except Exception as e:
-        row: dict[str, Any] = {col: None for col in COLUMNS}
+        row = {col: None for col in COLUMNS}
         row["filename"] = _canonical_name(dcm_path)
         row["error"] = f"{type(e).__name__}: {e}"
         return row
 
 
-def _load_existing_filenames(csv_path: Path) -> set:
-    if not csv_path.exists():
-        return set()
-    try:
-        existing_cols = pd.read_csv(csv_path, nrows=0).columns.tolist()
-    except Exception as e:
-        print(f"WARNING: could not parse existing {csv_path} for resume ({e}); "
-              f"fix or delete the file before re-running.")
-        raise
-    # Schema guard: resumed file must match the indexer schema exactly.
-    # Deviation (missing/extra/reordered columns) would corrupt the append.
-    if existing_cols != COLUMNS:
-        raise RuntimeError(f"Existing CSV {csv_path} has incompatible schema for resume.")
-    return set(pd.read_csv(csv_path, usecols=["filename"])["filename"].astype(str))
-
-
 def _append_rows(rows, csv_path: Path):
-    # Force COLUMNS order so appended chunks stay schema-consistent across runs.
     df = pd.DataFrame(rows, columns=COLUMNS)
-    write_header = not csv_path.exists()
-    df.to_csv(csv_path, mode="a", index=False, header=write_header)
+    df.to_csv(csv_path, mode="a", index=False, header=not csv_path.exists())
 
 
 def build_metadata_index(dcm_dir, output_csv, n_workers=None, batch_size=5000):
@@ -242,10 +190,9 @@ def build_metadata_index(dcm_dir, output_csv, n_workers=None, batch_size=5000):
     output_csv.parent.mkdir(parents=True, exist_ok=True)
 
     if n_workers is None:
-        n_workers = min(os.cpu_count() or 4, 16) # one for seq equivalence
+        n_workers = min(os.cpu_count() or 4, 16)
 
-    print(f"Listing files under {dcm_dir} ...")
-    # Accept .dcm and .dcm.gz; if both exist for the same slice, prefer .dcm.
+    # .dcm and .dcm.gz; prefer .dcm when both exist
     by_name: dict[str, Path] = {}
     for f in dcm_dir.iterdir():
         if f.suffix == ".dcm" or f.name.endswith(".dcm.gz"):
@@ -253,20 +200,14 @@ def build_metadata_index(dcm_dir, output_csv, n_workers=None, batch_size=5000):
             if key not in by_name or f.suffix == ".dcm":
                 by_name[key] = f
     all_files = sorted(by_name.values())
-    print(f"Found {len(all_files)} DICOM files")
+    print(f"Found {len(all_files)} DICOM files under {dcm_dir}")
 
-    done = _load_existing_filenames(output_csv)
-    if done:
-        before = len(all_files)
+    if output_csv.exists():                                  # resume
+        done = set(pd.read_csv(output_csv, usecols=["filename"])["filename"].astype(str))
         all_files = [f for f in all_files if _canonical_name(f) not in done]
-        print(f"Resuming: {before - len(all_files)} already in {output_csv}, "
-              f"{len(all_files)} to process.")
+        print(f"Resuming: {len(all_files)} files not yet in {output_csv}.")
 
-    if not all_files:
-        print("Nothing to do.")
-    else:
-        print(f"Extracting metadata with {n_workers} workers, "
-              f"batch_size={batch_size} ...")
+    if all_files:
         buf = []
         with Pool(n_workers) as pool:
             iterator = pool.imap_unordered(extract_metadata, all_files, chunksize=100)
@@ -279,60 +220,31 @@ def build_metadata_index(dcm_dir, output_csv, n_workers=None, batch_size=5000):
             _append_rows(buf, output_csv)
 
     df = pd.read_csv(output_csv)
-
-    err = df[df["error"].notna()]
-    if len(err):
-        print(f"\nWARNING: {len(err)} files failed metadata extraction:")
-        for _, r in err.head(10).iterrows():
-            print(f"  {r['filename']}: {r['error']}")
-        if len(err) > 10:
-            print(f"  ... and {len(err) - 10} more")
-
+    tilt = df["gantry_tilt_deg"].dropna()
     print(f"\nSaved metadata to {output_csv}")
     print(f"patients={df['patient_id'].nunique()}  "
           f"studies={df['study_uid'].nunique()}  "
           f"series={df['series_uid'].nunique()}  slices={len(df)}")
-
-    missing_z = df["image_pos_z"].isna().sum()
-    if missing_z:
-        print(f"WARNING: {missing_z} slices missing image_pos_z (cannot be ordered).")
-
-    tilt = df["gantry_tilt_deg"].dropna()
-    if len(tilt):
-        n_tilted = int((tilt > 0.5).sum())
-        print(f"Gantry tilt > 0.5 deg: {n_tilted}/{len(tilt)} slices ")
-
+    print(f"failed={int(df['error'].notna().sum())}  "
+          f"missing image_pos_z={int(df['image_pos_z'].isna().sum())}  "
+          f"gantry tilt > 0.5 deg: {int((tilt > 0.5).sum())}/{len(tilt)} slices")
     return df
 
 
-def _labeled_sibling_path(metadata_csv: Path) -> Path:
-    """<stem>_labeled<.ext> next to the metadata CSV."""
-    return metadata_csv.with_name(f"{metadata_csv.stem}_labeled{metadata_csv.suffix}")
-
-
 def autodetect_labels_csv(dcm_dir: Path) -> Path | None:
-    """Search dcm_dir then its parent for stage_2_train.csv, then stage_1_train.csv.
-    Returns the first hit, or None."""
-    candidates = []
+    """First of stage_2_train.csv, stage_1_train.csv in dcm_dir, then in its parent."""
     for d in (dcm_dir, dcm_dir.parent):
         for name in ("stage_2_train.csv", "stage_1_train.csv"):
-            candidates.append(d / name)
-    for p in candidates:
-        if p.is_file():
-            return p
+            if (d / name).is_file():
+                return d / name
     return None
 
 
-def join_labels(metadata_csv, labels_csv, output_csv=None):
-    """Pivot RSNA stage_*_train.csv onto the metadata CSV by SOPInstanceUID.
-    Long-form input -> 6 lbl_* columns via left-merge; slices without a label
-    row keep NaN. Default output is a sibling _labeled.csv (in-place would
-    break the indexer's resume guard)."""
-    labels_csv = Path(labels_csv)
+def join_labels(metadata_csv, labels_csv):
+    """Left-join the RSNA labels as 6 lbl_* columns; writes <metadata stem>_labeled.csv."""
     metadata_csv = Path(metadata_csv)
-    output_csv = Path(output_csv) if output_csv else _labeled_sibling_path(metadata_csv)
+    output_csv = metadata_csv.with_name(f"{metadata_csv.stem}_labeled{metadata_csv.suffix}")
 
-    print(f"Loading labels from {labels_csv} ...")
     lbl = pd.read_csv(labels_csv)
     parts = lbl["ID"].str.rsplit("_", n=1, expand=True)
     lbl["sop_uid"] = parts[0]
@@ -343,44 +255,24 @@ def join_labels(metadata_csv, labels_csv, output_csv=None):
               .add_prefix("lbl_")
               .reset_index())
 
-    print(f"Loading metadata from {metadata_csv} ...")
     df = pd.read_csv(metadata_csv)
     n_before = len(df)
     df = df.merge(wide, on="sop_uid", how="left")
-    n_matched = df["lbl_any"].notna().sum() if "lbl_any" in df.columns else 0
-    print(f"Joined: {n_matched}/{n_before} slices matched a label row.")
+    print(f"Joined: {df['lbl_any'].notna().sum()}/{n_before} slices matched a label row.")
     df.to_csv(output_csv, index=False)
     print(f"Wrote {output_csv}")
     return df
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument(
-        "--dcm_dir", required=True,
-        help="Directory containing .dcm or .dcm.gz files (e.g. stage_2_train).",
-    )
-    parser.add_argument(
-        "--output_csv", required=True,
-        help="Per-slice metadata CSV. Appended to if it already exists (resume).",
-    )
-    parser.add_argument(
-        "--labels_csv", default="auto",
-        help="RSNA stage_*_train.csv path; 'auto' (default) searches --dcm_dir "
-             "and its parent for stage_{2,1}_train.csv; 'none' to disable. "
-             "Output is written to a sibling <output_csv stem>_labeled.csv.",
-    )
-    parser.add_argument(
-        "--n_workers", type=int, default=None,
-        help="Parallel workers (default min(cpu_count, 16)).",
-    )
-    parser.add_argument(
-        "--batch_size", type=int, default=5000,
-        help="Rows per CSV flush — controls crash-resume granularity.",
-    )
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dcm_dir", required=True, help=".dcm / .dcm.gz directory")
+    parser.add_argument("--output_csv", required=True, help="appended to if it exists")
+    parser.add_argument("--labels_csv", default="auto",
+                        help="stage_*_train.csv, 'auto' (search dcm_dir and its parent) or 'none'")
+    parser.add_argument("--n_workers", type=int, default=None)
+    parser.add_argument("--batch_size", type=int, default=5000, help="rows per CSV flush")
     args = parser.parse_args()
 
     build_metadata_index(
@@ -394,14 +286,8 @@ if __name__ == "__main__":
         labels_path = None
     elif args.labels_csv == "auto":
         labels_path = autodetect_labels_csv(Path(args.dcm_dir))
-        if labels_path is None:
-            print("Labels: auto-detect found no stage_{2,1}_train.csv in "
-                  f"{args.dcm_dir} or its parent; skipping labels join.")
-        else:
-            print(f"Labels: auto-detected {labels_path}")
+        print(f"Labels: auto-detected {labels_path}")
     else:
         labels_path = Path(args.labels_csv)
-        if not labels_path.is_file():
-            raise FileNotFoundError(f"--labels_csv not found: {labels_path}")
     if labels_path is not None:
         join_labels(args.output_csv, labels_path)

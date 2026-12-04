@@ -3,7 +3,6 @@ diffdrr==0.5.1
 einops
 einops-exts
 hydra-core
-imageio
 lpips
 matplotlib
 monai
@@ -14,10 +13,10 @@ pandas
 Pillow
 pydicom
 pytorch-lightning
-requests
 rotary-embedding-torch
 scipy
 SimpleITK
+tensorboard
 torch
 torchvision
 tqdm

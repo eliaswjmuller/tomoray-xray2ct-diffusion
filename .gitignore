@@ -1,24 +1,47 @@
-*.pickle
-# run outputs are ignored, but results docs are tracked
-results/**
-!results/**/
-!results/**/*.md
-outputs/
-__pycache__/
-test.ipynb
-check.ipynb
-HEADROOM.md
-LESSONS.md
-PAPER_BRIEF.md
+# local notes and docs
+*.md
+!README.md
 
-# graphify / Claude Code tooling
-graphify-out/
+# tooling
 .claude/
-CLAUDE.md
+graphify-out/
 
-# OS / editor / Python junk
+# ad-hoc diagnostics
+evaluation/diag_sharp.py
+evaluation/peek_recon.py
+train/tb_curve.py
+train/sample_val.py
+*.ipynb
+
+# run outputs
+results/
+outputs/
+logs/
+*.log
+lightning_logs/
+tb/
+wandb/
+checkpoints/
+*_runs/
+*.ckpt
+*.pt
+*.pth
+*.pickle
+*.npz
+*.npy
+*.nii
+*.nii.gz
+*.csv
+*.png
+*.gif
+*.mp4
+
+# OS / editor / Python
 .DS_Store
+__pycache__/
 *.py[cod]
 .ipynb_checkpoints/
+.venv/
+venv/
 .vscode/
 .idea/

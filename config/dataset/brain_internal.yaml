@@ -1,26 +1,15 @@
 name: brain_internal
-# Internal diagnostic head CTs (fine-tuning target).
-root_dir: /home/user/Desktop/tomoray/datasets/brain_dataset/CTs
-ext: .nii.gz
-recursive: true
-
-# deduplicated scans, CT-BRAIN dropped, 30 healthy test / 10 val (train/make_internal_split.py)
-subset_csv: internal_dedup.csv
-split_by_patient: true      # group NORM/HEM/plain variants of a patient into one split (no leakage)
+root_dir: ${paths.internal}
+subset_csv: internal_dedup.csv   # train/make_internal_split.py
 
 image_channels: 1
-spatial_size: [128, 128, 96]   # match the pretrained model's input grid
+spatial_size: [128, 128, 96]
 
-# intensity window mapped onto [-1,1]. Sets what fraction of the range brain
-# contrast occupies, and therefore what the reconstruction loss prices.
-hu_min: 0
+hu_min: 0                   # window mapped onto [-1,1]
 hu_max: 100
 
-# RSNA replay during the fine-tune: a share of the train draws comes from RSNA train
-# (same subset/split as its pretrain), so the encoder stays general for the DDPM's
-# 88%-RSNA data and the 156 internal scans don't carry the whole fine-tune.
-replay:
-  root_dir: /home/user/Desktop/tomoray/datasets/Brain_RSNA_2019/brain_rsna_2019/nifti
+replay:                     # RSNA share of the fine-tune train draws
+  root_dir: ${paths.rsna}/nifti
   subset_csv: clean_subset_with_tilt.csv
   share: 0.5
   epoch_samples: 4000

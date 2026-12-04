@@ -1,11 +1,12 @@
 defaults:
+  - paths
   - dataset: brain_drr
   - model: ddpm
   - _self_
 
 hydra:
   job:
-    chdir: false          # keep cwd stable across accelerate processes
+    chdir: false
   output_subdir: null
   run:
     dir: outputs/ddpm_brain
