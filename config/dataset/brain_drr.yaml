@@ -1,0 +1,10 @@
+name: brain_drr
+folders:                    # pickles from data/generate_drr_brain.py
+  - ${paths.drr}/rsna_tilt_w0_100_a0_120
+  - ${paths.drr}/internal_w0_100_a0_120
+
+sample_shares:              # share of training draws, by folder basename
+  internal_w0_100_a0_120: 0.12
+
+pathology_fraction:         # pathological share of a cohort's draws
+  rsna_tilt_w0_100_a0_120: 0.21

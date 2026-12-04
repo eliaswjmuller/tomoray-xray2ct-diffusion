@@ -1,0 +1,30 @@
+seed: 1
+batch_size: 4               # per GPU
+num_workers: 8
+gpus: 3                     # DDP device count
+default_root_dir: ${paths.vqgan_runs}
+resume_from_checkpoint:
+finetune_from: ???          # pretrained ckpt
+max_epochs: 100
+precision: bf16-mixed
+gradient_clip_val: 1.0
+save_every_n_steps: 4000    # global steps, 2 per batch
+check_val_every_n_epoch: 1
+
+latent_noise: 0.1           # training noise on the latent, x latent std
+embedding_dim: 8
+n_hiddens: 16
+lr: 1e-5
+lr_warmup_steps: 500        # batches
+lr_decay_steps: 30000       # batches, cosine to lr_min_ratio x lr
+lr_min_ratio: 0.1
+downsample: [2, 2, 2]
+disc_channels: 64
+disc_layers: 3
+discriminator_iter_start: 0
+image_gan_weight: 1.0
+video_gan_weight: 1.0
+l1_weight: 4.0
+gan_feat_weight: 4.0
+perceptual_weight: 1.0
+num_groups: 8

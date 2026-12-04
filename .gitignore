@@ -1,5 +1,47 @@
-*.pickle
+# local notes and docs
+*.md
+!README.md
+
+# tooling
+.claude/
+graphify-out/
+
+# ad-hoc diagnostics
+evaluation/diag_sharp.py
+evaluation/peek_recon.py
+train/tb_curve.py
+train/sample_val.py
+*.ipynb
+
+# run outputs
 results/
 outputs/
+logs/
+*.log
+lightning_logs/
+tb/
+wandb/
+checkpoints/
+*_runs/
+*.ckpt
+*.pt
+*.pth
+*.pickle
+*.npz
+*.npy
+*.nii
+*.nii.gz
+*.csv
+*.png
+*.gif
+*.mp4
+
+# OS / editor / Python
+.DS_Store
 __pycache__/
-test.ipynb
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+.vscode/
+.idea/

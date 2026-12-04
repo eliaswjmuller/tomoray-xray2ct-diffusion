@@ -1,41 +1,43 @@
-name: diffusion_all_ctspine_test
-diffusion: GaussianDiffusion
-denoising_fn: Unet3D
+name: diffusion_brain_w0_100_cond_5view_a0_120_3d_dim128
 
+vqgan_ckpt: ${paths.vqgan_runs}/internal_w0_100_cont_replay__sp128x128x96/checkpoints/best-91-61272-0.0230.ckpt
 
-vqgan_ckpt: '/data/Istiak/code/vqgan/checkpoints/ctspine1k/lightning_logs/version_0/checkpoints/best_checkpoint-epoch=64-val/recon_loss=0.04.ckpt'
-
-diffusion_img_size: 64
-diffusion_depth_size: 64
+diffusion_img_size: 64      # latent h = w
+diffusion_depth_size: 48    # latent depth
 diffusion_num_channels: 8
 
-vol_size_mm: [400, 400, 400]
-det_size_mm: 400
+latent_mean: [-0.7633, 0.3578, 1.2577, -0.5243, -0.1298, -0.3415, 1.3985, 1.1494]   # per channel, tied to vqgan_ckpt
+latent_std: [1.9163, 2.2158, 3.0608, 1.9387, 1.5708, 1.8912, 1.6717, 2.6402]
 
+fusion:                     # must match data/generate_drr_brain.py
+  num_views: 5
+  total_deg: 120.0
+  start_deg: 0.0
+  endpoint: true            # -> [0,30,60,90,120] deg
+  sdd: 1000.0
+  sid: 500.0
+  det: 256
+  delx: 3.0
+  vol_spacing: 4.0          # latent voxel mm
+  render_spacing: 2.0       # CT voxel mm of the DRRs
+  n_features: 128           # per view, views concatenated
+  supersample: 2            # sub-voxel samples per axis
 
+dim: 128
 dim_mults: [1, 2, 4, 8]
 
-
-batch_size: 2
-train_lr: 1e-4            
-train_num_steps: 700000
-gradient_accumulate_every: 4
+batch_size: 2               # per GPU
+train_lr: 1e-4
+train_num_steps: 100000
+gradient_accumulate_every: 3
+max_grad_norm: 1.0
 ema_decay: 0.995
-amp: False
-
 
 timesteps: 1000
 sampling_timesteps: 250
-loss_type: l2
-objective: pred_noise
 cond_scale: 2.0
 
-
-results_folder: './results'
-results_folder_postfix: 'diffusion_experiment1'
-load_milestone: -1 
+results_folder: ${paths.ddpm_runs}
 save_and_sample_every: 1000
 
-num_workers: 8
-gpus: 0
-logger: tensorboard
+num_workers: 10

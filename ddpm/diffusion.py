@@ -1,54 +1,31 @@
-import math
 import copy
-import os.path
-import random
-
-import torch
-from torch.utils.tensorboard import SummaryWriter
-import torchvision
-from torch import nn, einsum
-import torch.nn.functional as F
+import math
+import os
 from functools import partial
-
-from torch.utils import data
 from pathlib import Path
-from torch.optim import Adam
-from torchvision import transforms as T, utils
-from torch.cuda.amp import autocast, GradScaler
-from PIL import Image
 
-from tqdm import tqdm
-from einops import rearrange
-from einops_exts import check_shape, rearrange_many
-
-
-from rotary_embedding_torch import RotaryEmbedding
-from torch.utils.data import Dataset, DataLoader
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.nn.functional as F
+from einops import rearrange
+from einops_exts import rearrange_many
+from PIL import Image
+from rotary_embedding_torch import RotaryEmbedding
+from torch import nn, einsum
+from torch.amp import autocast
+from torch.optim import Adam
+from torch.utils.data import DataLoader, WeightedRandomSampler
+from torch.utils.tensorboard import SummaryWriter
 
 from vq_gan_3d.model.vqgan import VQGAN
-from evaluation.metrics import Metrics
-from evaluation.dpm_solver_pytorch import NoiseScheduleVP, model_wrapper, DPM_Solver
+from evaluation.dpm_solver_pytorch import NoiseScheduleVP, DPM_Solver
 
-
-# helpers functions
 
 def exists(x):
     return x is not None
-
-
-def noop(*args, **kwargs):
-    pass
-
-
-def is_odd(n):
-    return (n % 2) == 1
-
-
-def default(val, d):
-    if exists(val):
-        return val
-    return d() if callable(d) else d
 
 
 def cycle(dl):
@@ -57,61 +34,10 @@ def cycle(dl):
             yield data
 
 
-def num_to_groups(num, divisor):
-    groups = num // divisor
-    remainder = num % divisor
-    arr = [divisor] * groups
-    if remainder > 0:
-        arr.append(remainder)
-    return arr
-
-
 def prob_mask_like(shape, prob, device):
     if prob == 1:
         return torch.ones(shape, device=device, dtype=torch.bool)
-    elif prob == 0:
-        return torch.zeros(shape, device=device, dtype=torch.bool)
-    else:
-        return torch.zeros(shape, device=device).float().uniform_(0, 1) < prob
-
-
-def is_list_str(x):
-    if not isinstance(x, (list, tuple)):
-        return False
-    return all([type(el) == str for el in x])
-
-
-def volume_to_gif(tensor, path, duration=100, loop=0):
-    """
-    :param tensor: [C, D, H, W]
-    """
-    tensor = (tensor.clone().detach() + 1) + 0.5
-    tensor = tensor.clamp(0, 1)
-
-    images_tensors = tensor.unbind(dim=1) 
-    
-    to_pil = T.ToPILImage()
-    images_pil = [to_pil(img) for img in images_tensors]
-
-    if len(images_pil) > 0:
-        images_pil[0].save(
-            path, 
-            save_all=True, 
-            append_images=images_pil[1:],
-            duration=duration, 
-            loop=loop,
-            optimize=False
-        )
-
-
-def normalize_img(t):
-    return t * 2 - 1
-
-
-def unnormalize_img(t):
-    return (t + 1) * 0.5
-
-# relative positional bias
+    return torch.zeros(shape, device=device).float().uniform_(0, 1) < prob
 
 
 class RelativePositionBias(nn.Module):
@@ -158,23 +84,9 @@ class RelativePositionBias(nn.Module):
         return rearrange(values, 'i j h -> h i j')
 
 
-# small helper modules
-
-
-class EMA():
-    def __init__(self, beta):
-        super().__init__()
-        self.beta = beta
-
-    def update_model_average(self, ma_model, current_model):
-        for current_params, ma_params in zip(current_model.parameters(), ma_model.parameters()):
-            old_weight, up_weight = ma_params.data, current_params.data
-            ma_params.data = self.update_average(old_weight, up_weight)
-
-    def update_average(self, old, new):
-        if old is None:
-            return new
-        return old * self.beta + (1 - self.beta) * new
+def ema_update(ema_model, model, beta):
+    for p, p_ema in zip(model.parameters(), ema_model.parameters()):
+        p_ema.data = p_ema.data * beta + (1 - beta) * p.data
 
 
 class Residual(nn.Module):
@@ -202,11 +114,17 @@ class SinusoidalPosEmb(nn.Module):
 
 
 def Upsample(dim):
-    return nn.ConvTranspose3d(dim, dim, (1, 4, 4), (1, 2, 2), (0, 1, 1))
+    return nn.ConvTranspose3d(dim, dim, 4, 2, 1)
 
 
 def Downsample(dim):
-    return nn.Conv3d(dim, dim, (1, 4, 4), (1, 2, 2), (0, 1, 1))
+    return nn.Conv3d(dim, dim, 4, 2, 1)
+
+
+def zero_module(m):
+    for p in m.parameters():
+        nn.init.zeros_(p)
+    return m
 
 
 class LayerNorm(nn.Module):
@@ -231,18 +149,13 @@ class PreNorm(nn.Module):
         x = self.norm(x)
         return self.fn(x, **kwargs)
 
-# building block modules
 
 class Block(nn.Module):
-    """
-     block = 3D Conv + Group norm + (scale_shift) + SiLU
-     scale_shift for time embedding
-
-    """
+    """3x3x3 conv + group norm + (time scale/shift) + SiLU"""
 
     def __init__(self, dim, dim_out, groups=8):
         super().__init__()
-        self.proj = nn.Conv3d(dim, dim_out, (1, 3, 3), padding=(0, 1, 1))
+        self.proj = nn.Conv3d(dim, dim_out, 3, padding=1)
         self.norm = nn.GroupNorm(groups, dim_out)
         self.act = nn.SiLU()
 
@@ -258,11 +171,6 @@ class Block(nn.Module):
 
 
 class ResnetBlock(nn.Module):
-    """
-     block = 3D Conv + Group norm + (scale_shift) + SiLU
-     ResnetBlock = 2* block + residual connection
-    """
-
     def __init__(self, dim, dim_out, *, time_emb_dim=None, groups=8):
         super().__init__()
         self.mlp = nn.Sequential(
@@ -278,7 +186,6 @@ class ResnetBlock(nn.Module):
     def forward(self, x, time_emb=None):
         scale_shift = None
         if exists(self.mlp):
-            assert exists(time_emb), 'time emb must be passed in'
             time_emb = self.mlp(time_emb)
             time_emb = rearrange(time_emb, 'b c -> b c 1 1 1')
             scale_shift = time_emb.chunk(2, dim=1)
@@ -287,6 +194,28 @@ class ResnetBlock(nn.Module):
 
         h = self.block2(h)
         return h + self.res_conv(x)
+
+
+class CondPyramid(nn.Module):
+    """Fused X-ray volume into every U-Net resolution, zero-init projections."""
+
+    def __init__(self, cond_channels, hidden, level_dims, mid_dim, groups=8):
+        super().__init__()
+        act = lambda: nn.Sequential(nn.GroupNorm(groups, hidden), nn.SiLU())
+        self.stem = nn.Sequential(nn.Conv3d(cond_channels, hidden, 1), act(),
+                                  nn.Conv3d(hidden, hidden, 3, padding=1), act())
+        self.downs = nn.ModuleList([nn.Sequential(nn.Conv3d(hidden, hidden, 3, stride=2, padding=1), act())
+                                    for _ in level_dims[1:]])
+        self.proj = nn.ModuleList([zero_module(nn.Conv3d(hidden, d, 1)) for d in level_dims])
+        self.proj_mid = zero_module(nn.Conv3d(hidden, mid_dim, 1))
+
+    def forward(self, cond):
+        c = self.stem(cond)
+        out = [self.proj[0](c)]
+        for down, proj in zip(self.downs, self.proj[1:]):
+            c = down(c)
+            out.append(proj(c))
+        return out, self.proj_mid(c)        # per down-level, bottleneck
 
 
 class SpatialLinearAttention(nn.Module):
@@ -317,9 +246,6 @@ class SpatialLinearAttention(nn.Module):
                         h=self.heads, x=h, y=w)
         out = self.to_out(out)
         return rearrange(out, '(b f) c h w -> b c f h w', b=b)
-
-
-# attention along space and time
 
 
 class EinopsToAndFrom(nn.Module):
@@ -357,64 +283,23 @@ class Attention(nn.Module):
         self.to_qkv = nn.Linear(dim, hidden_dim * 3, bias=False)
         self.to_out = nn.Linear(hidden_dim, dim, bias=False)
 
-    def forward(
-            self,
-            x,
-            pos_bias=None,
-            focus_present_mask=None
-    ):
-        n, device = x.shape[-2], x.device
-
+    def forward(self, x, pos_bias=None):
         qkv = self.to_qkv(x).chunk(3, dim=-1)
-
-        if exists(focus_present_mask) and focus_present_mask.all():
-            # if all batch samples are focusing on present
-            # it would be equivalent to passing that token's values through to the output
-            values = qkv[-1]
-            return self.to_out(values)
-
-        # split out heads
-
         q, k, v = rearrange_many(qkv, '... n (h d) -> ... h n d', h=self.heads)
 
-        # scale
-
         q = q * self.scale
-
-        # rotate positions into queries and keys for time attention
 
         if exists(self.rotary_emb):
             q = self.rotary_emb.rotate_queries_or_keys(q)
             k = self.rotary_emb.rotate_queries_or_keys(k)
 
-        # similarity
-
         sim = einsum('... h i d, ... h j d -> ... h i j', q, k)
-
-        # relative positional bias
 
         if exists(pos_bias):
             sim = sim + pos_bias
 
-        if exists(focus_present_mask) and not (~focus_present_mask).all():
-            attend_all_mask = torch.ones(
-                (n, n), device=device, dtype=torch.bool)
-            attend_self_mask = torch.eye(n, device=device, dtype=torch.bool)
-
-            mask = torch.where(
-                rearrange(focus_present_mask, 'b -> b 1 1 1 1'),
-                rearrange(attend_self_mask, 'i j -> 1 1 1 i j'),
-                rearrange(attend_all_mask, 'i j -> 1 1 1 i j'),
-            )
-
-            sim = sim.masked_fill(~mask, -torch.finfo(sim.dtype).max)
-
-        # numerical stability
-
         sim = sim - sim.amax(dim=-1, keepdim=True).detach()
         attn = sim.softmax(dim=-1)
-
-        # aggregate values
 
         out = einsum('... h i j, ... h j d -> ... h i d', attn, v)
         out = rearrange(out, '... h n d -> ... n (h d)')
@@ -422,61 +307,35 @@ class Attention(nn.Module):
 
 
 class Unet3D(nn.Module):
+    """3D denoiser; the fused X-ray volume `cond` is concatenated to the input and injected at every level."""
+
     def __init__(
         self,
-        dim,    # 64
-        cond_dim=None,
-        out_dim=None,
-        dim_mults=(1, 2, 4, 8),
-        channels=3,  
-        cond_channels=128,
+        dim,
+        dim_mults,
+        channels,
+        cond_channels,
         attn_heads=8,
         attn_dim_head=32,
-        use_bert_text_cond=False,
-        init_dim=None,
-        init_kernel_size=7,
-        use_sparse_linear_attn=True,
-        block_type='resnet',
         resnet_groups=8,
-        cond_drop_prob=0.2
     ):
         super().__init__()
-
-        # classifer free guidance
-
-        self.cond_drop_prob = cond_drop_prob
-
-        # temporal attention and its relative positional encoding
 
         rotary_emb = RotaryEmbedding(min(32, attn_dim_head))
 
         def temporal_attn(dim): return EinopsToAndFrom('b c f h w', 'b (h w) f c', Attention(
             dim, heads=attn_heads, dim_head=attn_dim_head, rotary_emb=rotary_emb))
 
-        # realistically will not be able to generate that many frames of video... yet
         self.time_rel_pos_bias = RelativePositionBias(
             heads=attn_heads, max_distance=32)
 
-        # initial conv
-
-        init_dim = default(init_dim, dim)
-        assert is_odd(init_kernel_size)
-
-        concat_channels = channels + cond_channels
-
-        init_padding = init_kernel_size // 2
-        self.init_conv = nn.Conv3d(concat_channels, init_dim, (1, init_kernel_size,
-                                   init_kernel_size), padding=(0, init_padding, init_padding)) # replace channels by concat_channels
+        self.init_conv = nn.Conv3d(channels + cond_channels, dim, (3, 7, 7), padding=(1, 3, 3))
 
         self.init_temporal_attn = Residual(
-            PreNorm(init_dim, temporal_attn(init_dim)))
+            PreNorm(dim, temporal_attn(dim)))
 
-        # dimensions
-        # [64, 64, 128, 256]  ,  [64, 128, 256, 512]
-        dims = [init_dim, *map(lambda m: dim * m, dim_mults)]  # [64, 64, 128, 256, 512]
-        in_out = list(zip(dims[:-1], dims[1:]))  # [(64, 64), (64, 128), (128, 256), (256, 512)]
-
-        # time conditioning
+        dims = [dim, *map(lambda m: dim * m, dim_mults)]
+        in_out = list(zip(dims[:-1], dims[1:]))
 
         time_dim = dim * 4
         self.time_mlp = nn.Sequential(
@@ -486,28 +345,21 @@ class Unet3D(nn.Module):
             nn.Linear(time_dim, time_dim)
         )
 
-        # layers 
-
         self.downs = nn.ModuleList([])
         self.ups = nn.ModuleList([])
 
         num_resolutions = len(in_out)
 
-        # block type
-
         block_klass = partial(ResnetBlock, groups=resnet_groups)
-        block_klass_cond = partial(block_klass, time_emb_dim=time_dim)  # replace cond_dim by time_dim
+        block_klass_cond = partial(block_klass, time_emb_dim=time_dim)
 
-        # modules for all layers
-
-        for ind, (dim_in, dim_out) in enumerate(in_out):  # [(64, 64), (64, 128), (128, 256), (256, 512)]
+        for ind, (dim_in, dim_out) in enumerate(in_out):
             is_last = ind >= (num_resolutions - 1)
 
             self.downs.append(nn.ModuleList([
                 block_klass_cond(dim_in, dim_out),
                 block_klass_cond(dim_out, dim_out),
-                Residual(PreNorm(dim_out, SpatialLinearAttention(
-                    dim_out, heads=attn_heads))) if use_sparse_linear_attn else nn.Identity(),
+                Residual(PreNorm(dim_out, SpatialLinearAttention(dim_out, heads=attn_heads))),
                 Residual(PreNorm(dim_out, temporal_attn(dim_out))),
                 Downsample(dim_out) if not is_last else nn.Identity()
             ]))
@@ -515,12 +367,9 @@ class Unet3D(nn.Module):
         mid_dim = dims[-1]
         self.mid_block1 = block_klass_cond(mid_dim, mid_dim)
 
-        spatial_attn = EinopsToAndFrom(
-            'b c f h w', 'b f (h w) c', Attention(mid_dim, heads=attn_heads))
-
-        self.mid_spatial_attn = Residual(PreNorm(mid_dim, spatial_attn))
-        self.mid_temporal_attn = Residual(
-            PreNorm(mid_dim, temporal_attn(mid_dim)))
+        # attention over the whole bottleneck volume
+        self.mid_attn = Residual(PreNorm(mid_dim, EinopsToAndFrom(
+            'b c f h w', 'b (f h w) c', Attention(mid_dim, heads=attn_heads))))
 
         self.mid_block2 = block_klass_cond(mid_dim, mid_dim)
 
@@ -530,90 +379,69 @@ class Unet3D(nn.Module):
             self.ups.append(nn.ModuleList([
                 block_klass_cond(dim_out * 2, dim_in),
                 block_klass_cond(dim_in, dim_in),
-                Residual(PreNorm(dim_in, SpatialLinearAttention(
-                    dim_in, heads=attn_heads))) if use_sparse_linear_attn else nn.Identity(),
+                Residual(PreNorm(dim_in, SpatialLinearAttention(dim_in, heads=attn_heads))),
                 Residual(PreNorm(dim_in, temporal_attn(dim_in))),
                 Upsample(dim_in) if not is_last else nn.Identity()
             ]))
 
-        out_dim = default(out_dim, channels)
+        self.cond_pyramid = CondPyramid(
+            cond_channels, dim, [d for d, _ in in_out], mid_dim, groups=resnet_groups)
+
         self.final_conv = nn.Sequential(
             block_klass(dim * 2, dim),
-            nn.Conv3d(dim, out_dim, 1)
+            nn.Conv3d(dim, channels, 1)
         )
 
-
-    def forward_with_cond_scale(
-        self,
-        *args,
-        cond_scale=2.,
-        **kwargs
-    ):
-        logits = self.forward(*args, cond_drop_prob=0., **kwargs)
+    def forward_with_cond_scale(self, x, time, cond, cond_scale):
+        """Classifier-free guidance: null + cond_scale * (conditional - null)."""
+        logits = self.forward(x, time, cond, cond_drop_prob=0.)
         if cond_scale == 1:
             return logits
 
-        null_logits = self.forward(*args, cond_drop_prob=1., **kwargs)
-        
+        null_logits = self.forward(x, time, cond, cond_drop_prob=1.)
+
         return null_logits + (logits - null_logits) * cond_scale
 
-    
-
-    def forward(
-        self,
-        x,
-        time,
-        cond=None,
-        cond_drop_prob=0.,
-        prob_focus_present=0.,
-        focus_present_mask=None
-
-
-    ):
-        
+    def forward(self, x, time, cond, cond_drop_prob=0.):
         batch, device = x.shape[0], x.device
 
-        cond_drop_prob = default(cond_drop_prob, self.cond_drop_prob)
+        biases = {}
+        def pos_bias(n):        # depth shrinks per level
+            if n not in biases:
+                biases[n] = self.time_rel_pos_bias(n, device=device)
+            return biases[n]
 
-        focus_present_mask = default(focus_present_mask, lambda: prob_mask_like(
-            (batch,), prob_focus_present, device=device))
-        
-        time_rel_pos_bias = self.time_rel_pos_bias(x.shape[2], device=x.device)
-
-
-        if cond is not None and cond_drop_prob > 0:
+        # null condition = zeroed fused volume
+        if cond_drop_prob > 0:
             mask = prob_mask_like((batch,), cond_drop_prob, device=device)
             mask = rearrange(mask, 'b -> b 1 1 1 1')
             cond = cond * (1 - mask.float())
-        
-        # early fusion (concat with F_avg)
-        if cond is not None:
-            assert cond.shape[2:] == x.shape[2:], "Feature volume must match latent dimensions"
-            x = torch.cat([x, cond], dim=1)
 
-        
+        inject, inject_mid = self.cond_pyramid(cond)
+
+        x = torch.cat([x, cond], dim=1)
+
         x = self.init_conv(x)
         r = x.clone()
 
-        x = self.init_temporal_attn(x, pos_bias=time_rel_pos_bias)
+        x = self.init_temporal_attn(x, pos_bias=pos_bias(x.shape[2]))
 
-        t = self.time_mlp(time) if exists(self.time_mlp) else None
-        
+        t = self.time_mlp(time)
+
         h = []
 
-        for block1, block2, spatial_attn, temporal_attn, downsample in self.downs:
+        for ind, (block1, block2, spatial_attn, temporal_attn, downsample) in enumerate(self.downs):
+            x = x + inject[ind]
             x = block1(x, t)
             x = block2(x, t)
             x = spatial_attn(x)
-            x = temporal_attn(x, pos_bias=time_rel_pos_bias,
-                              focus_present_mask=focus_present_mask)
+            x = temporal_attn(x, pos_bias=pos_bias(x.shape[2]))
             h.append(x)
             x = downsample(x)
 
+        x = x + inject_mid
         x = self.mid_block1(x, t)
-        x = self.mid_spatial_attn(x)
-        x = self.mid_temporal_attn(
-            x, pos_bias=time_rel_pos_bias, focus_present_mask=focus_present_mask)
+        x = self.mid_attn(x)
         x = self.mid_block2(x, t)
 
         for block1, block2, spatial_attn, temporal_attn, upsample in self.ups:
@@ -621,14 +449,11 @@ class Unet3D(nn.Module):
             x = block1(x, t)
             x = block2(x, t)
             x = spatial_attn(x)
-            x = temporal_attn(x, pos_bias=time_rel_pos_bias,
-                              focus_present_mask=focus_present_mask)
+            x = temporal_attn(x, pos_bias=pos_bias(x.shape[2]))
             x = upsample(x)
 
         x = torch.cat((x, r), dim=1)
         return self.final_conv(x)
-
-# model
 
 
 def extract(a, t, x_shape):
@@ -638,10 +463,7 @@ def extract(a, t, x_shape):
 
 
 def cosine_beta_schedule(timesteps, s=0.008):
-    """
-    cosine schedule
-    as proposed in https://openreview.net/forum?id=-NEXDKk8gZ
-    """
+    """cosine schedule, https://openreview.net/forum?id=-NEXDKk8gZ"""
     steps = timesteps + 1
     x = torch.linspace(0, timesteps, steps, dtype=torch.float64)
     alphas_cumprod = torch.cos(
@@ -651,20 +473,20 @@ def cosine_beta_schedule(timesteps, s=0.008):
     return torch.clip(betas, 0, 0.9999)
 
 
-
 class GaussianDiffusion(nn.Module):
+    """Noise-prediction DDPM (L2) on the standardised latent of the frozen autoencoder."""
+
     def __init__(
         self,
         denoise_fn,
         *,
+        vqgan_ckpt,
         image_size,
         num_frames,
-        channels=8,
-        timesteps=1000,
-        loss_type='l1',
-        use_dynamic_thres=False,
-        dynamic_thres_percentile=0.9,
-        vqgan_ckpt=None,
+        channels,
+        timesteps,
+        latent_mean,
+        latent_std,
     ):
         super().__init__()
 
@@ -673,33 +495,28 @@ class GaussianDiffusion(nn.Module):
         self.num_frames = num_frames
         self.denoise_fn = denoise_fn
 
-        if vqgan_ckpt:
-            self.vqgan = VQGAN.load_from_checkpoint(vqgan_ckpt).cuda()
-            self.vqgan.eval()
-        
-        else:
-            self.vqgan = None
-        
+        # per latent channel; must match vqgan_ckpt
+        self.latent_mean = [float(v) for v in latent_mean]
+        self.latent_std = [float(v) for v in latent_std]
+
+        self.vqgan = VQGAN.load_from_checkpoint(vqgan_ckpt, weights_only=False)
+        self.vqgan.eval().requires_grad_(False)
+
         betas = cosine_beta_schedule(timesteps)
 
         alphas = 1. - betas
         alphas_cumprod = torch.cumprod(alphas, axis=0)
         alphas_cumprod_prev = F.pad(alphas_cumprod[:-1], (1, 0), value=1.)
 
-        timesteps, = betas.shape
-        self.num_timesteps = int(timesteps)
-        self.loss_type = loss_type
-
-        # register buffer helper function that casts float64 to float32
+        self.num_timesteps = timesteps
 
         def register_buffer(name, val): return self.register_buffer(
             name, val.to(torch.float32))
 
+        # only betas and the two sqrt_* q(x_t | x_0) buffers are read; the rest are checkpoint keys
         register_buffer('betas', betas)
         register_buffer('alphas_cumprod', alphas_cumprod)
         register_buffer('alphas_cumprod_prev', alphas_cumprod_prev)
-
-        # calculations for diffusion q(x_t | x_{t-1}) and others
 
         register_buffer('sqrt_alphas_cumprod', torch.sqrt(alphas_cumprod))
         register_buffer('sqrt_one_minus_alphas_cumprod',
@@ -711,651 +528,321 @@ class GaussianDiffusion(nn.Module):
         register_buffer('sqrt_recipm1_alphas_cumprod',
                         torch.sqrt(1. / alphas_cumprod - 1))
 
-        # calculations for posterior q(x_{t-1} | x_t, x_0)
-
         posterior_variance = betas * \
             (1. - alphas_cumprod_prev) / (1. - alphas_cumprod)
 
-        # above: equal to 1. / (1. / (1. - alpha_cumprod_tm1) + alpha_t / beta_t)
-
         register_buffer('posterior_variance', posterior_variance)
-
-        # below: log calculation clipped because the posterior variance is 0 at the beginning of the diffusion chain
-
         register_buffer('posterior_log_variance_clipped',
                         torch.log(posterior_variance.clamp(min=1e-20)))
         register_buffer('posterior_mean_coef1', betas *
                         torch.sqrt(alphas_cumprod_prev) / (1. - alphas_cumprod))
         register_buffer('posterior_mean_coef2', (1. - alphas_cumprod_prev)
                         * torch.sqrt(alphas) / (1. - alphas_cumprod))
-        
-        # dynamic thresholding when sampling
 
-        self.use_dynamic_thres = use_dynamic_thres
-        self.dynamic_thres_percentile = dynamic_thres_percentile
+    def latent_stats(self, ref):
+        """(mean, std) broadcastable against a (B, C, D, H, W) latent like `ref`."""
+        return tuple(torch.as_tensor(v, dtype=ref.dtype, device=ref.device).reshape(1, -1, 1, 1, 1)
+                     for v in (self.latent_mean, self.latent_std))
 
-    def q_sample(self, x_start, t, noise=None):
-        noise = default(noise, lambda: torch.randn_like(x_start))
-
-        return (
-            extract(self.sqrt_alphas_cumprod, t, x_start.shape) * x_start +
-            extract(self.sqrt_one_minus_alphas_cumprod,
-                    t, x_start.shape) * noise
-        )
-    
-    def q_mean_variance(self, x_start, t):
-        mean = extract(self.sqrt_alphas_cumprod, t, x_start.shape) * x_start
-        variance = extract(1. - self.alphas_cumprod, t, x_start.shape)
-        log_variance = extract(
-            self.log_one_minus_alphas_cumprod, t, x_start.shape)
-        return mean, variance, log_variance
-
-    def predict_start_from_noise(self, x_t, t, noise):
-        return (
-            extract(self.sqrt_recip_alphas_cumprod, t, x_t.shape) * x_t -
-            extract(self.sqrt_recipm1_alphas_cumprod, t, x_t.shape) * noise
-        )
-
-    def q_posterior(self, x_start, x_t, t):
-        posterior_mean = (
-            extract(self.posterior_mean_coef1, t, x_t.shape) * x_start +
-            extract(self.posterior_mean_coef2, t, x_t.shape) * x_t
-        )
-        posterior_variance = extract(self.posterior_variance, t, x_t.shape)
-        posterior_log_variance_clipped = extract(
-            self.posterior_log_variance_clipped, t, x_t.shape)
-        return posterior_mean, posterior_variance, posterior_log_variance_clipped
-    
-    def p_mean_variance(self, x, t, clip_denoised: bool, cond=None, cond_scale=1.):
-        
-        x_recon = self.predict_start_from_noise(
-            x, t=t, noise=self.denoise_fn.forward_with_cond_scale(x, t, cond=cond, cond_scale=cond_scale))
-
-        if clip_denoised:
-            s = 1.
-            if self.use_dynamic_thres:
-                s = torch.quantile(
-                    rearrange(x_recon, 'b ... -> b (...)').abs(),
-                    self.dynamic_thres_percentile,
-                    dim=-1
-                )
-
-                s.clamp_(min=1.)
-                s = s.view(-1, *((1,) * (x_recon.ndim - 1)))
-
-            # clip by threshold, depending on whether static or dynamic
-            x_recon = x_recon.clamp(-s, s) / s
-
-        model_mean, posterior_variance, posterior_log_variance = self.q_posterior(
-            x_start=x_recon, x_t=x, t=t)
-        return model_mean, posterior_variance, posterior_log_variance
+    def decode_latent(self, z):
+        with torch.autocast(z.device.type, enabled=False):      # fp32
+            z = z.float()
+            mean, std = self.latent_stats(z)
+            return self.vqgan.decode(z * std + mean)
 
     @torch.inference_mode()
-    def p_sample(self, x, t, cond=None, cond_scale=1., clip_denoised=True):
-        b, *_, device = *x.shape, x.device
-        model_mean, _, model_log_variance = self.p_mean_variance(
-            x=x, t=t, clip_denoised=clip_denoised, cond=cond, cond_scale=cond_scale)
+    def sample_dpm(self, cond, cond_scale=1., batch_size=1, steps=20):
+        """DPM-Solver++(2M) sample, decoded to image space; one volume per row of `cond`."""
+        solver = DPM_Solver(
+            lambda x, t: self.denoise_fn.forward_with_cond_scale(x, t, cond, cond_scale),
+            NoiseScheduleVP(self.betas))
+
+        x_T = torch.randn((cond.shape[0], self.channels, self.num_frames, self.image_size, self.image_size),
+                          device=self.betas.device)
+
+        return self.decode_latent(solver.sample(x_T, steps))
+
+    def forward(self, x, cond, cond_drop_prob=0.):
+        """Training loss; x: raw CT [B, 1, D, H, W], cond: fused X-ray volume."""
+        # fp32: the latent is the diffusion target
+        with torch.no_grad(), torch.autocast(x.device.type, enabled=False):
+            x = self.vqgan.encode(x.float())
+            mean, std = self.latent_stats(x)
+            x = (x - mean) / std
+
+        t = torch.randint(0, self.num_timesteps, (x.shape[0],), device=x.device).long()
         noise = torch.randn_like(x)
-        # no noise when t == 0
-        nonzero_mask = (1 - (t == 0).float()).reshape(b,
-                                                      *((1,) * (len(x.shape) - 1)))
-        return model_mean + nonzero_mask * (0.5 * model_log_variance).exp() * noise
 
-    @torch.inference_mode()
-    def p_sample_loop(self, shape, cond=None, cond_scale=1.):
-        device = self.betas.device
-
-        b = shape[0]
-        img = torch.randn(shape, device=device)
-
-        for i in tqdm(reversed(range(0, self.num_timesteps)), desc='sampling loop time step', total=self.num_timesteps):
-            img = self.p_sample(img, torch.full(
-                (b,), i, device=device, dtype=torch.long), cond=cond, cond_scale=cond_scale)
-
-        return img
-
-    @torch.inference_mode()
-    def sample(self, cond=None, cond_scale=1., batch_size=1):
-
-        device = next(self.denoise_fn.parameters()).device
-
-
-        batch_size = cond.shape[0] if exists(cond) else batch_size
-        image_size = self.image_size
-        channels = self.channels
-        num_frames = self.num_frames
-        _sample = self.p_sample_loop(
-            (batch_size, channels, num_frames, image_size, image_size), cond=cond, cond_scale=cond_scale)
-
-        if isinstance(self.vqgan, VQGAN):
-            # denormalize TODO: Remove eventually
-            _sample = (((_sample + 1.0) / 2.0) * (self.vqgan.codebook.embeddings.max() -
-                                                  self.vqgan.codebook.embeddings.min())) + self.vqgan.codebook.embeddings.min()
-
-            _sample = self.vqgan.decode(_sample, quantize=True)
-        else:
-            unnormalize_img(_sample)
-
-        return _sample
-
-    @torch.inference_mode()
-    def sample_dpm(self, cond=None, cond_scale=1., batch_size=1, steps=20):
-
-        device = self.betas.device
-
-        noise_schedule = NoiseScheduleVP(schedule='discrete', betas=self.betas)
-
-        def unet_conditioned_wrapper(x, t, **kwargs):
-            return self.denoise_fn.forward_with_cond_scale(x, t, cond=cond, cond_scale=cond_scale)
-        
-        model_fn = model_wrapper(
-            unet_conditioned_wrapper,
-            noise_schedule,
-            model_type="noise"
+        x_noisy = (
+            extract(self.sqrt_alphas_cumprod, t, x.shape) * x +
+            extract(self.sqrt_one_minus_alphas_cumprod, t, x.shape) * noise
         )
 
-        dpm_solver = DPM_Solver(model_fn, noise_schedule, algorithm_type='dpmsolver++')
+        return F.mse_loss(noise, self.denoise_fn(x_noisy, t, cond, cond_drop_prob=cond_drop_prob))
 
 
-        batch_size = cond.shape[0] if exists(cond) else batch_size
-        image_size = self.image_size
-        channels = self.channels
-        num_frames = self.num_frames
-
-        x_T = torch.randn((batch_size, channels, num_frames, image_size, image_size), device=device)
-
-        x_sample = dpm_solver.sample(
-            x_T,
-            steps=steps,
-            order=2,
-            skip_type="time_uniform",
-            method="multistep",
-        )
-
-        if isinstance(self.vqgan, VQGAN):
-            x_sample = (((x_sample + 1.0) / 2.0) * (self.vqgan.codebook.embeddings.max() -
-                                                    self.vqgan.codebook.embeddings.min())) + self.vqgan.codebook.embeddings.min()
-            x_sample = self.vqgan.decode(x_sample, quantize=True)
-        else:
-            x_sample = unnormalize_img(x_sample)
-
-        return x_sample
-    
-    @torch.inference_mode()
-    def interpolate(self, x1, x2, t=None, lam=0.5):
-        b, *_, device = *x1.shape, x1.device
-        t = default(t, self.num_timesteps - 1)
-
-        assert x1.shape == x2.shape
-
-        t_batched = torch.stack([torch.tensor(t, device=device)] * b)
-        xt1, xt2 = map(lambda x: self.q_sample(x, t=t_batched), (x1, x2))
-
-        img = (1 - lam) * xt1 + lam * xt2
-        for i in tqdm(reversed(range(0, t)), desc='interpolation sample time step', total=t):
-            img = self.p_sample(img, torch.full(
-                (b,), i, device=device, dtype=torch.long))
-
-        return img
-
-
-    def p_losses(self, x_start, t, cond=None, noise=None, **kwargs):
-        b, c, f, h, w, device = *x_start.shape, x_start.device
-        noise = default(noise, lambda: torch.randn_like(x_start))
-
-        x_noisy = self.q_sample(x_start=x_start, t=t, noise=noise)
-
-        x_recon = self.denoise_fn(x_noisy, t, cond=cond, **kwargs)
-
-        if self.loss_type == 'l1':
-            loss = F.l1_loss(noise, x_recon)
-        elif self.loss_type == 'l2':
-            loss = F.mse_loss(noise, x_recon)
-        else:
-            raise NotImplementedError()
-
-        return loss
-
-    def forward(self, x, *args, **kwargs):
-        """
-        :param x: raw CT [B, 1, D, H, W]
-        """
-        if isinstance(self.vqgan, VQGAN):
-            with torch.no_grad():
-                x = self.vqgan.encode(
-                    x, quantize=False, include_embeddings=True)
-                # normalize to -1 and 1
-                x = ((x - self.vqgan.codebook.embeddings.min()) /
-                     (self.vqgan.codebook.embeddings.max() -
-                      self.vqgan.codebook.embeddings.min())) * 2.0 - 1.0
-        else:
-            print("Hi")
-            x = normalize_img(x)
-
-        b, device, img_size, = x.shape[0], x.device, self.image_size
-        check_shape(x, 'b c f h w', c=self.channels,
-                    f=self.num_frames, h=img_size, w=img_size)
-        t = torch.randint(0, self.num_timesteps, (b,), device=device).long()
-
-        return self.p_losses(x, t, *args, **kwargs)
-
-class Trainer(object):
+class Trainer:
     def __init__(
         self,
         diffusion_model,
         fusion_model,
-        cfg,
-        accelerator=None,
-        dataset=None,
-        val_dataset=None,
+        accelerator,
+        dataset,
+        val_dataset,
         *,
-        ema_decay=0.995,
-        num_frames=16,
-        train_batch_size=32,
-        train_lr=1e-4,
-        train_num_steps=100000,
-        gradient_accumulate_every=2,
-        amp=False,
+        train_sample_weights,
+        cond_scale,
+        ema_decay,
+        train_batch_size,
+        train_lr,
+        train_num_steps,
+        gradient_accumulate_every,
+        max_grad_norm,
+        save_and_sample_every,
+        results_folder,
+        num_workers,
         step_start_ema=2000,
         update_ema_every=10,
-        save_and_sample_every=1000,
-        results_folder='./results',
-        num_sample_rows=1,
-        max_grad_norm=None,
-        num_workers=20,
-        use_tensorboard=True,
-        debug_overfit=True
     ):
-        super().__init__()
-
         self.accelerator = accelerator
-        self.is_main = self.accelerator.is_main_process if self.accelerator else True
-        self.device = self.accelerator.device if self.accelerator else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.is_main = accelerator.is_main_process
+        self.device = accelerator.device
 
         self.model = diffusion_model
         self.fusion_model = fusion_model
 
-        self.ema = EMA(ema_decay)
+        # the Fusion encoder gets the same EMA as the denoiser
+        self.ema_decay = ema_decay
         self.ema_model = copy.deepcopy(self.model).to(self.device)
+        self.ema_fusion = copy.deepcopy(self.fusion_model).to(self.device)
 
         self.update_ema_every = update_ema_every
-
         self.step_start_ema = step_start_ema
         self.save_and_sample_every = save_and_sample_every
 
-        self.batch_size = train_batch_size
-        self.image_size = diffusion_model.image_size
         self.gradient_accumulate_every = gradient_accumulate_every
         self.train_num_steps = train_num_steps
+        self.max_grad_norm = max_grad_norm
 
-        image_size = diffusion_model.image_size
-        channels = diffusion_model.channels
-        num_frames = diffusion_model.num_frames
+        self.cond_scale = cond_scale
 
-        self.cfg = cfg
-        self.debug_overfit = debug_overfit
+        self.results_folder = Path(results_folder)
+        self.results_folder.mkdir(exist_ok=True, parents=True)
 
-        self.writer = None
-        if use_tensorboard and self.is_main:
+        if self.is_main:
             log_dir = os.path.join(results_folder, 'logs')
             self.writer = SummaryWriter(log_dir=log_dir)
             print(f"Logs saved in {log_dir}")
+            print(f'found {len(dataset)} CTs.')
 
-        assert dataset is not None, "Provide a dataset"
-        self.ds = dataset
-
-        if self.is_main:
-            print(f'found {len(self.ds)} CTs.')
-        assert len(self.ds) > 0, 'need to have at least 1 CT to start training'
-
+        # cohort-weighted sampling
         dl = DataLoader(
-            self.ds,
+            dataset,
             batch_size=train_batch_size,
-            shuffle=True,
+            sampler=WeightedRandomSampler(train_sample_weights, num_samples=len(dataset), replacement=True),
             pin_memory=True,
             num_workers=num_workers,
-
         )
-    
-        val_dl = DataLoader(
+        # stays unprepared: validation runs on main only
+        self.val_dl = DataLoader(
             val_dataset,
             batch_size=1,
             shuffle=False,
             pin_memory=True,
             num_workers=num_workers,
         )
-
         self.opt = Adam(
-            list(diffusion_model.parameters()) + list(fusion_model.parameters()), 
+            list(diffusion_model.parameters()) + list(fusion_model.parameters()),
             lr=train_lr
-            )
+        )
 
-        if self.accelerator:
-            self.model, self.fusion_model, self.opt, dl, val_dl = self.accelerator.prepare(
-                self.model, self.fusion_model, self.opt, dl, val_dl
-            )
-        else:
-            self.model = self.model.to(self.device)
-            self.fusion_model = self.fusion_model.to(self.device)
+        self.model, self.fusion_model, self.opt, dl = self.accelerator.prepare(
+            self.model, self.fusion_model, self.opt, dl
+        )
+        self.dl = cycle(dl)
 
-        self.val_dl = val_dl
-        self.metrics = Metrics(results_folder, val_dl)
-
-        if self.debug_overfit:
-            print("Debug mode:")
-
-            self.static_batch = next(iter(dl))
-
-            def infinite_static_loader():
-                while True:
-                    yield self.static_batch
-            
-            self.dl = infinite_static_loader()
-        else:
-            self.dl = cycle(dl)
-
-
-        self.len_dataloader = len(dl)
-        
         self.step = 0
+        self.amp = self.device.type == "cuda"     # bf16, as Accelerator(mixed_precision="bf16")
 
-        self.amp = amp
-        self.scaler = GradScaler(enabled=amp)
-        self.max_grad_norm = max_grad_norm
-
-        self.num_sample_rows = num_sample_rows
-        self.results_folder = Path(results_folder)
-        self.results_folder.mkdir(exist_ok=True, parents=True)
-
-        self.reset_parameters()
-
-    def reset_parameters(self):
-        unwrapped_model = self.accelerator.unwrap_model(self.model) if self.accelerator else self.model
-        self.ema_model.load_state_dict(unwrapped_model.state_dict())
+    def unwrapped(self):
+        unwrap = self.accelerator.unwrap_model
+        return unwrap(self.model), unwrap(self.fusion_model)
 
     def step_ema(self):
+        model, fusion = self.unwrapped()
         if self.step < self.step_start_ema:
-            self.reset_parameters()
-            return
-        unwrapped_model = self.accelerator.unwrap_model(self.model) if self.accelerator else self.model
-        self.ema.update_model_average(self.ema_model, unwrapped_model)
+            self.ema_model.load_state_dict(model.state_dict())
+            self.ema_fusion.load_state_dict(fusion.state_dict())
+        else:
+            ema_update(self.ema_model, model, self.ema_decay)
+            ema_update(self.ema_fusion, fusion, self.ema_decay)
 
     def save(self, milestone):
-
-        if not self.is_main:
-            return
-        
-        unwrapped_model = self.accelerator.unwrap_model(self.model) if self.accelerator else self.model
-        unwrapped_fusion = self.accelerator.unwrap_model(self.fusion_model) if self.accelerator else self.fusion_model
-
+        """sample-{milestone}.pt: slim EMA pair; resume.pt: full state, overwritten."""
+        model, fusion = self.unwrapped()
         data = {
             'step': self.step,
-            'model': unwrapped_model.state_dict(),
-            'fusion': unwrapped_fusion.state_dict(),
+            'model': model.state_dict(),
+            'fusion': fusion.state_dict(),
             'ema': self.ema_model.state_dict(),
-            'scaler': self.scaler.state_dict()
+            'ema_fusion': self.ema_fusion.state_dict(),
+            'opt': self.opt.state_dict(),
         }
         path_cp = os.path.join(self.results_folder, 'checkpoints')
         os.makedirs(path_cp, exist_ok=True)
-        path = os.path.join(path_cp, f'sample-{milestone}.pt')
-        torch.save(data, path)
+        torch.save({k: data[k] for k in ('step', 'ema', 'ema_fusion')},
+                   os.path.join(path_cp, f'sample-{milestone}.pt'))
+        tmp = os.path.join(path_cp, 'resume.pt.tmp')
+        torch.save(data, tmp)
+        os.replace(tmp, os.path.join(path_cp, 'resume.pt'))   # atomic
 
-    def load(self, milestone, map_location=None, **kwargs):
-        if milestone == -1:
-            all_paths = os.listdir(os.path.join(self.results_folder, 'checkpoints'))
-            all_milestones = [int((p.split('.')[0]).split("-")[-1]) for p in all_paths if p.endswith('.pt')]
-            assert len(
-                all_milestones) > 0, 'need to have at least one milestone to load from latest checkpoint (milestone == -1)'
-            milestone = max(all_milestones)
-
-        if map_location:
-            data = torch.load(milestone, map_location=map_location)
-        else:
-            print('found checkpoint', os.path.join(self.results_folder, 'checkpoints', f"sample-{milestone}.pt"))
-            data = torch.load(os.path.join(self.results_folder, 'checkpoints', f"sample-{milestone}.pt"))
+    def load(self):
+        """Resume from resume.pt."""
+        path = os.path.join(self.results_folder, 'checkpoints', 'resume.pt')
+        print('found checkpoint', path)
+        data = torch.load(path, map_location=self.device)
 
         self.step = data['step']
-        self.model.load_state_dict(data['model'], **kwargs)
-        self.fusion_model.load_state_dict(data['fusion'])
-        self.ema_model.load_state_dict(data['ema'], **kwargs)
-        self.scaler.load_state_dict(data['scaler'])
-        print("checkpoint is successful loaded")
+        model, fusion = self.unwrapped()
+        model.load_state_dict(data['model'])
+        fusion.load_state_dict(data['fusion'])
+        self.ema_model.load_state_dict(data['ema'])
+        self.ema_fusion.load_state_dict(data['ema_fusion'])
+        self.opt.load_state_dict(data['opt'])
 
-    def save_image(self, image_tensor, path, cols=3):
-        B, C, H, W = image_tensor.shape
-        plt.figure(figsize=(50, 50))
-        for i in range(B):
-            plt.subplot(B // cols + 1, cols, i + 1)
-            img = image_tensor[i].cpu().numpy().transpose(1, 2, 0)
-            img = (img - img.min()) / (img.max() - img.min())
-            plt.imshow(img, cmap='gray' if C == 1 else None)
-            plt.axis('off')
-        plt.savefig(path)
-        plt.close()
+    def save_fusion_maps(self, cond):
+        """Channel-mean mid-slices of the fused volume, one PNG per plane."""
+        out = self.results_folder / 'debug_fusion_maps'
+        out.mkdir(exist_ok=True)
+        f = cond.detach().cpu()
+        d, h, w = (s // 2 for s in f.shape[2:])
+        for name, sl in (('axial', f[:, :, d]), ('coronal', f[:, :, :, h]), ('sagittal', f[:, :, :, :, w])):
+            sl = sl.mean(dim=1)
+            sl = (sl - sl.min()) / (sl.max() - sl.min() + 1e-8)
+            plt.figure(figsize=(50, 50))
+            for i, img in enumerate(sl.numpy()):
+                plt.subplot(len(sl) // 3 + 1, 3, i + 1)
+                plt.imshow((img - img.min()) / (img.max() - img.min()), cmap='gray')
+                plt.axis('off')
+            plt.savefig(str(out / f'fusion_{name}_{self.step}.png'))
+            plt.close()
 
     def save_comparison(self, real, fake, path):
-
+        # fixed [0,1] window, no per-panel autoscale
         plt.figure(figsize=(10, 5))
         plt.subplot(1, 2, 1)
         plt.title("Real CT")
-        plt.imshow(real.numpy(), cmap='gray')
+        plt.imshow(real.numpy(), cmap='gray', vmin=0.0, vmax=1.0)
         plt.axis('off')
 
         plt.subplot(1, 2, 2)
-        plt.title("Generated")
-        plt.imshow(fake.numpy(), cmap='gray')
+        plt.title(f"Generated [{fake.min():.2f},{fake.max():.2f}]")
+        plt.imshow(fake.numpy(), cmap='gray', vmin=0.0, vmax=1.0)
         plt.axis('off')
-        
+
         plt.savefig(path)
         plt.close()
 
-    def train(
-        self,
-        prob_focus_present=0.,
-        focus_present_mask=None,
-        log_fn=noop
-    ):
-        assert callable(log_fn)
-        assert self.train_num_steps >= self.step_start_ema, 'num_steps must be greater that start_ema'
+    def save_gif(self, real_vol, fake_vol, milestone, phase):
+        """real_vol, fake_vol: (D, H, W); axial gif, generated | real"""
+        out = self.results_folder / 'video_results' / phase
+        out.mkdir(parents=True, exist_ok=True)
+
+        def to_uint8(t):
+            t = (t - t.min()) / (t.max() - t.min() + 1e-8)
+            return (t * 255).astype(np.uint8)
+
+        real, fake = to_uint8(real_vol), to_uint8(fake_vol)
+        frames = [Image.fromarray(np.concatenate((fake[d], real[d]), axis=1)) for d in range(len(real))]
+        frames[0].save(
+            str(out / f'step_{milestone}_sample_0_1_axial.gif'),
+            save_all=True, append_images=frames[1:], duration=100, loop=0
+        )
+
+    def log_sample(self, phase, xrays, real, milestone):
+        """One EMA sample for `xrays`: mid-slice PNG and TensorBoard images against `real`, axial GIF."""
+        gen = self.ema_model.sample_dpm(
+            cond=self.ema_fusion(xrays), cond_scale=self.cond_scale, batch_size=1, steps=20)
+
+        mid = gen.shape[2] // 2
+        gen_slice = (gen[0, 0, mid].cpu() + 1) * 0.5
+        real_slice = (real[0, 0, mid].cpu() + 1) * 0.5
+
+        out = self.results_folder / f'{phase}_samples'
+        out.mkdir(exist_ok=True)
+        self.save_comparison(real_slice, gen_slice, str(out / f'sample-{milestone}.png'))
+
+        self.writer.add_image(f"{phase.capitalize()}/GT", real_slice.unsqueeze(0), self.step)
+        self.writer.add_image(f"{phase.capitalize()}/Generated", gen_slice.unsqueeze(0), self.step)
+
+        self.save_gif(real[0, 0].cpu().numpy(), gen[0, 0].cpu().numpy(), milestone, phase)
+
+    def train(self):
         while self.step < self.train_num_steps:
             for i in range(self.gradient_accumulate_every):
                 batch = next(self.dl)
 
                 img = batch['image'].to(self.device)
                 xrays = batch['projections'].to(self.device)
-                angles = batch['angles'].to(self.device)
 
-                with autocast(enabled=self.amp):
-                    
-                    cond = self.fusion_model(xrays, angles)
+                with autocast(self.device.type, dtype=torch.bfloat16, enabled=self.amp):
+                    cond = self.fusion_model(xrays)
 
-                    if self.step % self.save_and_sample_every == 0 and self.is_main:
+                    if self.step % self.save_and_sample_every == 0 and self.is_main and i == 0:
+                        self.save_fusion_maps(cond)
 
-                        debug_dir = self.results_folder / 'debug_fusion_maps'
-                        debug_dir.mkdir(exist_ok=True)
+                    # condition dropped 10% of the time for classifier-free guidance
+                    loss = self.model(img, cond=cond, cond_drop_prob=0.1)
 
-                        with torch.no_grad():
-                            fusion_features = cond.detach().cpu()
-                            
-                            d_mid = fusion_features.shape[2] // 2
-                            h_mid = fusion_features.shape[3] // 2
-                            w_mid = fusion_features.shape[4] // 2
-
-                            slice_axial = fusion_features[:, :, d_mid, :, :].mean(dim=1, keepdim=True)
-                            slice_coronal = fusion_features[:, :, :, h_mid, :].mean(dim=1, keepdim=True)
-                            slice_sagittal = fusion_features[:, :, :, :, w_mid].mean(dim=1, keepdim=True)
-
-                            def save_norm(tensor, name):
-                                        vmin, vmax = tensor.min(), tensor.max()
-                                        tensor = (tensor - vmin) / (vmax - vmin + 1e-8)
-                                        self.save_image(tensor, str(debug_dir / f'{name}_{self.step}.png'))
-
-                            save_norm(slice_axial, 'fusion_axial')
-                            save_norm(slice_coronal, 'fusion_coronal')
-                            save_norm(slice_sagittal, 'fusion_sagittal')
-
-
-
-                    if self.debug_overfit:
-                        current_cond_drop = 0.0
-                    else:
-                        current_cond_drop = 0.1
-
-                    loss = self.model(
-                        img,
-                        cond=cond,
-                        # classifier free guidance
-                        cond_drop_prob=current_cond_drop
-                    )
-
-                if self.accelerator:
-                    self.accelerator.backward(loss / self.gradient_accumulate_every)
-                else:
-                    self.scaler.scale(loss / self.gradient_accumulate_every).backward()
+                self.accelerator.backward(loss / self.gradient_accumulate_every)
 
             if self.step % 10 == 0 and self.is_main:
                 print(f'{self.step}: {loss.item()}')
+                self.writer.add_scalar('loss/train', loss.item(), self.step)
 
-                if self.writer:
-                    self.writer.add_scalar('loss/train', loss.item(), self.step)
-
-            if self.is_main:
-                log_fn({'loss': loss.item()})
-
-            if self.accelerator:
-                if exists(self.max_grad_norm):
-                    self.accelerator.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+            # the denoiser and the Fusion encoder are clipped together
+            grad_norm = self.accelerator.clip_grad_norm_(
+                list(self.model.parameters()) + list(self.fusion_model.parameters()), self.max_grad_norm)
+            # skip non-finite steps; grad_norm is identical on every rank
+            if torch.isfinite(grad_norm).all():
                 self.opt.step()
-                self.opt.zero_grad()
-            else:
-                if exists(self.max_grad_norm):
-                    self.scaler.unscale_(self.opt)
-                    nn.utils.clip_grad_norm_(
-                        self.model.parameters(), self.max_grad_norm)
-
-                self.scaler.step(self.opt)
-                self.scaler.update()
-                self.opt.zero_grad()
+            elif self.is_main:
+                print(f'{self.step}: non-finite loss/grad, step skipped '
+                      f'(loss={loss.item()}, grad_norm={grad_norm})')
+            self.opt.zero_grad()
 
             if self.step % self.update_ema_every == 0:
                 self.step_ema()
 
             if self.step != 0 and self.step % self.save_and_sample_every == 0 and self.is_main:
                 self.ema_model.eval()
-                self.fusion_model.eval()
+                self.ema_fusion.eval()
+                milestone = self.step // self.save_and_sample_every
 
                 with torch.no_grad():
-
-                    print("Calculating Validation Loss..")
                     total_val_loss = 0.0
                     for val_batch in self.val_dl:
                         val_img = val_batch["image"].to(self.device)
                         val_xrays = val_batch["projections"].to(self.device)
-                        val_angles = val_batch["angles"].to(self.device)
 
-                        with autocast(enabled=self.amp):
-                            val_cond = self.fusion_model(val_xrays, val_angles)
-                            val_loss = self.ema_model(
-                                val_img,
-                                cond=val_cond,
-                                cond_drop_prob=0.0
-                            )
-                        
-                        total_val_loss+= val_loss.item()
+                        with autocast(self.device.type, dtype=torch.bfloat16, enabled=self.amp):
+                            val_loss = self.ema_model(val_img, cond=self.ema_fusion(val_xrays))
 
-                        avg_val_loss = total_val_loss / len(self.val_dl)
-                        print(f"Validation Loss at step {self.step}: {avg_val_loss:.4f}")
+                        total_val_loss += val_loss.item()
 
-                        if self.writer:
-                            self.writer.add_scalar('loss/val', avg_val_loss, self.step)
+                    avg_val_loss = total_val_loss / len(self.val_dl)
+                    print(f"Validation Loss at step {self.step}: {avg_val_loss:.4f}")
+                    self.writer.add_scalar('loss/val', avg_val_loss, self.step)
 
-                    milestone = self.step // self.save_and_sample_every
-                    print(f"Sampling for milestone {milestone}...")
+                    # last training case, then the first validation case
+                    self.log_sample('train', xrays[:1], img[:1], milestone)
+                    val_batch = next(iter(self.val_dl))
+                    self.log_sample('val', val_batch["projections"].to(self.device),
+                                    val_batch["image"].to(self.device), milestone)
 
-                    train_sample_dir = self.results_folder / 'train_samples'
-                    val_sample_dir = self.results_folder / 'val_samples'
-                    train_sample_dir.mkdir(exist_ok=True)
-                    val_sample_dir.mkdir(exist_ok=True)
-
-                    # Inference on training set
-                    sample_xrays = xrays[:1]
-                    sample_angles = angles[:1]
-                    real_img = img[:1]
-                    
-                    sample_cond = self.fusion_model(sample_xrays, sample_angles)
-
-                    all_samples = self.ema_model.sample_dpm(
-                        cond=sample_cond,
-                        cond_scale=2.0,
-                        batch_size = 1,
-                        steps=20
-                    )
-
-                    mid = all_samples.shape[2] // 2
-                    gen_slice = all_samples[0, 0, mid, :, :].cpu()
-                    real_slice = real_img[0, 0, mid, :, :].cpu()
-
-                    gen_slice = (gen_slice + 1) * 0.5
-                    real_slice = (real_slice + 1) * 0.5 
-                    
-                    self.save_comparison(
-                        real_slice,
-                        gen_slice,
-                        str(train_sample_dir / f'sample-{milestone}.png')
-                    )
-
-                    if self.writer:
-                        self.writer.add_image("Train/GT", real_slice.unsqueeze(0), self.step)
-                        self.writer.add_image("Train/Generated", gen_slice.unsqueeze(0), self.step)
-
-
-                    gen_vol_np = all_samples[0, 0].cpu().numpy()
-                    real_vol_np = real_img[0, 0].cpu().numpy()
-
-                    self.metrics.save_gif(real_vol=real_vol_np, fake_vol=gen_vol_np, milestone=milestone, phase='train')
-
-                    # Inference on validation set
-                    val_sample_batch = next(iter(self.val_dl))
-                    sample_xrays_val = val_sample_batch["projections"][:1].to(self.device)
-                    sample_angles_val = val_sample_batch["angles"][:1].to(self.device)
-                    real_img_val = val_sample_batch["image"][:1].to(self.device)
-
-                    sample_cond_val = self.fusion_model(sample_xrays_val, sample_angles_val)
-                    gen_val = self.ema_model.sample_dpm(
-                        cond=sample_cond_val, cond_scale=2.0, batch_size=1, steps=20
-                    )
-
-                    mid_v = gen_val.shape[2] // 2
-                    gen_slice_v = (gen_val[0, 0, mid_v, :, :].cpu() + 1) * 0.5
-                    real_slice_v = (real_img_val[0, 0, mid_v, :, :].cpu() + 1) * 0.5
-
-                    self.save_comparison(
-                        real_slice_v, gen_slice_v, 
-                        str(val_sample_dir / f'sample-{milestone}.png')
-                    )
-
-                    if self.writer:
-                        self.writer.add_image("Val/GT", real_slice_v.unsqueeze(0), self.step)
-                        self.writer.add_image("Val/Generated", gen_slice_v.unsqueeze(0), self.step)
-
-                    gen_val_np = gen_val[0, 0].cpu().numpy()
-                    real_val_np = real_img_val[0, 0].cpu().numpy()
-                    
-                    self.metrics.save_gif(real_vol=real_val_np, fake_vol=gen_val_np, milestone=milestone, phase="val")
-                    
-                    if milestone % 5 == 0:
-                        self.metrics.update_metrics(self.ema_model, self.fusion_model, self.step)
-                    
-                    
-                    if self.writer:
-                        self.writer.add_image("GT", real_slice.unsqueeze(0), self.step)
-                        self.writer.add_image("Generated", gen_slice.unsqueeze(0), self.step)
-                
                 self.save(milestone)
-                self.fusion_model.train()
-            
+
             self.step += 1
-            
+
         if self.is_main:
             print('Training completed')
-

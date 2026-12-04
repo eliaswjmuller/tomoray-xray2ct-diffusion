@@ -1,0 +1,9 @@
+defaults:
+  - paths
+  - dataset: rsna_brain
+  - model: vq_gan_3d_brain
+  - _self_
+
+hydra:
+  run:
+    dir: outputs/${now:%Y-%m-%d}/${now:%H-%M-%S}

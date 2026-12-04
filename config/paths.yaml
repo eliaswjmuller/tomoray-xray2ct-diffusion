@@ -1,0 +1,8 @@
+# host paths: change root (or override root=...) to move everything
+root: /home/user/Desktop/tomoray
+paths:
+  rsna: ${root}/datasets/Brain_RSNA_2019/brain_rsna_2019
+  internal: ${root}/datasets/brain_dataset/CTs
+  drr: ${root}/datasets/drr_brain
+  vqgan_runs: ${root}/vqgan_runs
+  ddpm_runs: ${root}/ddpm_runs

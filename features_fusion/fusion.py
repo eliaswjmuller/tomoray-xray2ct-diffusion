@@ -1,105 +1,57 @@
 import torch
 import torch.nn as nn
-from .unet import Unet2d
 import torch.nn.functional as F
-import numpy as np
+
+from .unet import Unet2d
+from .cone_geometry import ConeBeamGeometry, view_angles
+
 
 class Fusion(nn.Module):
-    def __init__(self, volume_shape=(64, 64, 64), vol_size_mm=(240, 240, 240), det_size_mm=240.0, n_features=128):
+    """Back-projects per-view 2D U-Net features into the latent volume (D, H, W) along cone-beam rays."""
+
+    def __init__(self, volume_shape, vol_spacing, n_features, sdd, sid, det_h, det_w, delx, render_spacing,
+                 num_views=5, total_deg=120.0, start_deg=0.0, endpoint=True, supersample=1):
         super().__init__()
-        
-        self.volume_shape = volume_shape
-        self.vol_size_mm = vol_size_mm
-        self.det_size_mm = det_size_mm
-
-        # CT have only one channel
+        # diffDRR draws CT voxel i over [i, i+1]: half a voxel off
+        self.register_buffer("render_offset_mm", torch.tensor(float(render_spacing) / 2))
+        self.supersample = int(supersample)
+        self.out_channels = n_features * num_views
+        self.volume_shape = tuple(volume_shape)
+        self.vol_spacing = vol_spacing
+        self.geom = ConeBeamGeometry(
+            view_angles(num_views, total_deg, start_deg, endpoint),
+            sdd=sdd, sid=sid, det_h=det_h, det_w=det_w, delx=delx,
+        )
         self.unet = Unet2d(n_channels=1, n_classes=n_features)
+        self._grid = None  # (S, V, D, H, W, 2), S = supersample^3, cached per device
 
-    
-    def get_sampling_grid(self, angles, device):
+    def _get_grid(self, device):
+        if self._grid is None or self._grid.device != device:
+            n = self.supersample
+            sp = self.vol_spacing
+            frac = [(k + 0.5) / n - 0.5 for k in range(n)]      # sub-voxel centres
+            o = self.render_offset_mm.item()
+            self._grid = torch.stack([
+                self.geom.sampling_grid(self.volume_shape, sp, device,
+                                        offset_mm=(o + a * sp, o + b * sp, o + c * sp))
+                for a in frac for b in frac for c in frac])
+        return self._grid
 
-        batch_size, n_views = angles.shape
+    def project_and_fuse(self, features):
+        """(B, V, C, h, w) view features -> (B, V*C, D, H, W), views concatenated."""
+        B, V, C, h, w = features.shape
         D, H, W = self.volume_shape
+        grids = self._get_grid(features.device)         # (S, V, D, H, W, 2)
+        feats = features.reshape(B * V, C, h, w)
+        sampled = 0
+        for grid in grids:                               # loop keeps memory at one sample set
+            g = grid.unsqueeze(0).expand(B, -1, -1, -1, -1, -1).reshape(B * V, D * H * W, 1, 2)
+            sampled = sampled + F.grid_sample(feats, g, align_corners=True, padding_mode="zeros")
+        return (sampled / len(grids)).reshape(B, V * C, D, H, W)
 
-        d_range = torch.linspace(-self.vol_size_mm[0]/2, self.vol_size_mm[0]/2, D, device=device)
-        h_range = torch.linspace(-self.vol_size_mm[1]/2, self.vol_size_mm[1]/2, H, device=device)
-        w_range = torch.linspace(-self.vol_size_mm[2]/2, self.vol_size_mm[2]/2, W, device=device)
-
-        grid_d, grid_h, grid_w = torch.meshgrid(d_range, h_range, w_range, indexing="ij")
-        # Width (X), Height (Y), Depth (Z)
-        points_3d = torch.stack([grid_w.flatten(), grid_h.flatten(), grid_d.flatten()], dim=0)
-
-        all_grids = []
-
-        for b in range(batch_size):
-            view_grids = []
-            for n in range(n_views):
-                angle = angles[b, n]
-
-
-                cos_a = torch.cos(angle)
-                sin_a = torch.sin(angle)
-
-                R = torch.tensor([
-                    [cos_a, -sin_a, 0],
-                    [sin_a,  cos_a, 0],
-                    [0,      0,     1]
-                ], device=device, dtype=torch.float32)
-
-                rot_points = torch.matmul(R, points_3d)
-
-
-                u = rot_points[0, :]
-                v = rot_points[2, :]
-
-                u_norm = 2 * (u / self.det_size_mm)
-                v_norm = 2 * (v / self.det_size_mm)
-
-
-                grid = torch.stack([u_norm, v_norm], dim=-1)
-
-                grid = grid.view(D, H, W , 2)
-                
-                view_grids.append(grid)
-
-            all_grids.append(torch.stack(view_grids, dim=0))
-        
-        return torch.stack(all_grids, dim=0)
-    
-
-    def project_and_fuse(self, features, angles):
-        
-        batch_size, n_views, C, h, w = features.shape
-        D, H, W = self.volume_shape
-
-        grids = self.get_sampling_grid(angles, features.device)
-
-        features_flat = features.view(batch_size*n_views, C, h, w)
-
-        grids_flat = grids.view(batch_size*n_views, 1,  D*H*W, 2)
-
-        sampled = F.grid_sample(features_flat, grids_flat, align_corners=True, padding_mode='zeros')
-        
-        sampled_vol = sampled.view(batch_size, n_views, C, D, H, W)
-        fused = torch.mean(sampled_vol, dim=1)
-        # (B, C, D, H, W) -> (B, C, H, W, D)
-        fused_aligned = fused.permute(0, 1, 3, 4, 2)
-        return fused
-
-
-    def forward(self, x_rays, angles):
-
-        batch_size, n_views, C, H, W = x_rays.shape
-
-        x_reshaped = x_rays.view(batch_size * n_views, C, H, W)
-
-        features_2d = self.unet(x_reshaped)
-
-        n_feat = features_2d.shape[1]
-        features_2d = features_2d.view(batch_size, n_views, n_feat, H, W)
-
-        return self.project_and_fuse(features_2d, angles)
-
-    def forward_bypass(self, x_rays, angles):
-
-        return self.project_and_fuse(x_rays, angles)
+    def forward(self, x_rays):
+        """x_rays: (B, V, 1, Hd, Wd); always fp32, also inside the training autocast."""
+        with torch.autocast(x_rays.device.type, enabled=False):
+            B, V, C, Hd, Wd = x_rays.shape
+            f2d = self.unet(x_rays.float().reshape(B * V, C, Hd, Wd))
+            return self.project_and_fuse(f2d.reshape(B, V, f2d.shape[1], Hd, Wd))

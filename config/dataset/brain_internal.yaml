@@ -1,0 +1,15 @@
+name: brain_internal
+root_dir: ${paths.internal}
+subset_csv: internal_dedup.csv   # train/make_internal_split.py
+
+image_channels: 1
+spatial_size: [128, 128, 96]
+
+hu_min: 0                   # window mapped onto [-1,1]
+hu_max: 100
+
+replay:                     # RSNA share of the fine-tune train draws
+  root_dir: ${paths.rsna}/nifti
+  subset_csv: clean_subset_with_tilt.csv
+  share: 0.5
+  epoch_samples: 4000

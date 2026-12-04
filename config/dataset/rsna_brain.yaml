@@ -1,0 +1,9 @@
+name: rsna2019_clean
+root_dir: ${paths.rsna}/nifti
+subset_csv: clean_subset_with_tilt.csv   # same subset as the DRRs
+
+image_channels: 1
+spatial_size: [128, 128, 96]
+
+hu_min: 0                   # window mapped onto [-1,1]
+hu_max: 100
