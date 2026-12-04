@@ -331,6 +331,10 @@ class VQGAN(pl.LightningModule):
         opt_disc.step()
         self.untoggle_optimizer(opt_disc)
 
+        if self.lr_schedule_on():
+            for sch in self.lr_schedulers():
+                sch.step()
+
         self.log("train/loss_ae", loss_ae, prog_bar=True, on_step=True, on_epoch=True)
 
     def validation_step(self, batch, batch_idx):
@@ -355,7 +359,23 @@ class VQGAN(pl.LightningModule):
                                     lr=lr, betas=(0.5, 0.9))
         # Manual optimization: return optimizers directly; self.optimizers()
         # then yields them in this order (opt_ae, opt_disc).
-        return [opt_ae, opt_disc]
+        if not self.lr_schedule_on():
+            return [opt_ae, opt_disc]
+        m = self.cfg.model
+        warm, decay, lo = int(m.get("lr_warmup_steps", 0)), int(m.get("lr_decay_steps", 0)), float(m.get("lr_min_ratio", 0.1))
+
+        def factor(step):   # batches: linear warmup, then cosine to lo over `decay`
+            if step < warm:
+                return (step + 1) / warm
+            if not decay:
+                return 1.0
+            t = min(1.0, (step - warm) / decay)
+            return lo + (1 - lo) * 0.5 * (1 + math.cos(math.pi * t))
+        return [opt_ae, opt_disc], [torch.optim.lr_scheduler.LambdaLR(o, factor) for o in (opt_ae, opt_disc)]
+
+    def lr_schedule_on(self):
+        m = self.cfg.model
+        return bool(m.get("lr_warmup_steps", 0) or m.get("lr_decay_steps", 0))
     
     def log_images(self, batch, **kwargs):
         log = dict()

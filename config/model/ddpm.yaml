@@ -3,10 +3,9 @@ diffusion: GaussianDiffusion
 denoising_fn: Unet3D
 
 
-# Brain-window VQGAN at [0,100]. ??? until the [0,100] fine-tune is scored (NEXT_STEPS.md,
-# "Retarget"); Hydra refuses to start on ???, so the [0,80] values cannot leak in.
-# Previous: internal_w0_80_from_ep77 best-561 ([0,80], internal TEST core MAE 3.75 HU).
-vqgan_ckpt: ???
+# Continuous AE at [0,100]: RSNA pretrain best-195 -> internal fine-tune with 50% RSNA
+# replay, best-91. Internal TEST core MAE 1.36 HU, slope 0.987, sigma 1.97; RSNA 0.53.
+vqgan_ckpt: /home/user/Desktop/tomoray/vqgan_runs/internal_w0_100_cont_replay__sp128x128x96/checkpoints/best-91-61272-0.0230.ckpt
 
 seed: 1
 
@@ -15,13 +14,11 @@ diffusion_img_size: 64      # h = w
 diffusion_depth_size: 48    # f (non-cubic)
 diffusion_num_channels: 8
 
-# Latent standardization -> x0 ~ N(0,1). Tied to vqgan_ckpt above; re-measure if it
-# changes. Replaces the old codebook min/max normalization, which gave std 0.072
-# because ~95% of the 4096 codes are dead (perplexity ~220) and set the min/max.
-# Measure with train/measure_latent_stats.py AFTER repointing brain_drr.yaml.
-# [0,80] best-561 was -0.2772 / 5.5407; wide window -0.1517 / 2.3610.
-latent_mean: ???
-latent_std: ???
+# Latent standardization -> x0 ~ N(0,1), per channel. Tied to vqgan_ckpt above;
+# re-measure if it changes (train/measure_latent_stats.py, 48 vols of the DRR set).
+# Channel stds spread 1.95x and means -0.76..+1.40, so one scalar would not centre them.
+latent_mean: [-0.7633, 0.3578, 1.2577, -0.5243, -0.1298, -0.3415, 1.3985, 1.1494]
+latent_std: [1.9163, 2.2158, 3.0608, 1.9387, 1.5708, 1.8912, 1.6717, 2.6402]
 
 # Cone-beam geometry for Fusion. MUST match data/generate_drr_brain.py.
 fusion:

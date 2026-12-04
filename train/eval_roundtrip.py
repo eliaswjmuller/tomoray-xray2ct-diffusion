@@ -13,6 +13,9 @@ intensity window changes. MAE is decomposed into slope / bias / residual: a sing
 conflates "recovers less true variation" with "systematically offset", which are
 different failures with different fixes.
 
+Spine pickles store vertebra labels; those cases are reported on the bone metric
+(inside the masks + rim outside) instead of the brain bands.
+
 Overrides: +n_cases=24 +split=val
 """
 import os
@@ -27,9 +30,9 @@ torch.serialization.add_safe_globals([MetaTensor])
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ddpm.diffusion import Unet3D, GaussianDiffusion
-from evaluation.hu_metrics import (to_hu, band_stats, hu_profile,
+from evaluation.hu_metrics import (to_hu, band_stats, spine_stats, hu_profile,
                                    format_band, format_profile,
-                                   GM_WM_CONTRAST, CORE_LO, CORE_HI)
+                                   GM_WM_CONTRAST, CORE_LO, CORE_HI, RIM_MM)
 from get_ddpm_dataset import get_dataset, get_hu_window, indices_by_source
 
 @hydra.main(version_base=None, config_path="../config", config_name="base_cfg")
@@ -71,7 +74,13 @@ def run(cfg: DictConfig):
           f"{100*80/(win[1]-win[0]):.1f}% of the range -- that fraction is what\n"
           f"the reconstruction loss prices\n")
 
-    rows, prof, cores, srcs = [], [], [], []
+    # per-cohort index -> (dataset, local index), for the stored vertebra labels
+    where, off = {}, 0
+    for d in val_ds.datasets:
+        where.update({off + k: (d, k) for k in range(len(d))})
+        off += len(d)
+
+    rows, prof, cores, srcs, bones = [], [], [], [], []
     for c, (src, idx) in enumerate(plan):
         x = val_ds[idx]["image"].unsqueeze(0).to(device)       # (1,1,D,H,W)
         with torch.no_grad():
@@ -93,12 +102,41 @@ def run(cfg: DictConfig):
         rows.append((mae, psnr, st["mae"], st["slope"], st["bias"], st["resid"],
                      st["frac"]))
         srcs.append(src)
+        labels = where[idx][0].stored(where[idx][1], "mask")
+        if labels is not None:
+            sp = spine_stats(xh, rh, labels, float(cfg.model.fusion.render_spacing))
+            bones.append([sp[k] for k in ("bone_mae", "bone_slope", "bone_bias",
+                                          "bone_resid", "rim_mae", "bone_frac")])
+            print(f"[{c+1:2d}/{len(plan)}] {src[:10]:<10} idx={idx:5d}  bone MAE="
+                  f"{sp['bone_mae']:6.2f}HU  a={sp['bone_slope']:5.3f}  "
+                  f"rim MAE={sp['rim_mae']:6.2f}HU  vol MAE={sp['vol_hu']:6.2f}HU")
+            continue
         print(f"[{c+1:2d}/{len(plan)}] {src:<10} idx={idx:5d}  "
               + format_band("", st))
 
     a = np.array(rows, dtype=np.float64)
     C_all = np.array(cores, dtype=np.float64)
     S = np.array(srcs)
+    if bones:
+        B = np.array(bones, dtype=np.float64)
+        print("\n" + "=" * 72)
+        print("AUTOENCODER ROUND-TRIP CEILING, SPINE  (no diffusion)")
+        print("=" * 72)
+        print(f"  BONE = inside the vertebra masks ({100*np.nanmean(B[:,5]):.1f}% of voxels)")
+        print(f"     MAE      = {np.nanmean(B[:,0]):6.2f} HU  +- {np.nanstd(B[:,0]):.2f}")
+        print(f"     slope a  = {np.nanmean(B[:,1]):6.3f}      (1.0 = variation fully recovered)")
+        print(f"     bias  b  = {np.nanmean(B[:,2]):+6.2f} HU   (0.0 = no systematic offset)")
+        print(f"     resid s  = {np.nanmean(B[:,3]):6.2f} HU   (0.0 = nothing unexplained)")
+        print(f"  RIM  = {RIM_MM:.0f} mm shell outside the masks:  MAE = {np.nanmean(B[:,4]):6.2f} HU")
+        print(f"  global MAE {a[:,0].mean()/2*(win[1]-win[0]):6.2f} HU, PSNR {a[:,1].mean():.2f} dB")
+        print("\n  error by ground-truth HU:")
+        P = np.array([[r[4] for r in c] for c in prof], dtype=np.float64)
+        fr = np.array([[r[3] for r in c] for c in prof], dtype=np.float64)
+        print(f"  {'HU bin':>16} {'% vox':>7} {'MAE (HU)':>10}")
+        for k, r in enumerate(prof[0]):
+            print(f"  {f'[{r[0]},{r[1]})':>16} {100*np.nanmean(fr[:,k]):>6.1f}% "
+                  f"{np.nanmean(P[:,k]):>10.2f}")
+        return
     print("\n" + "=" * 72)
     print("PER COHORT  (band 0-80 HU | core 20-40 HU)")
     print("=" * 72)

@@ -10,7 +10,7 @@ DRR=/home/user/Desktop/tomoray/datasets/drr_brain
 HU=(--hu-min 0 --hu-max 100)         # TARGET window; render window stays at its wide default
 VIEWS=(--num-views 5 --total-deg 120 --endpoint)   # [0,30,60,90,120] deg, = ddpm.yaml fusion
 TAG=w0_100_a0_120                    # folder suffix; brain_drr.yaml folders/sample_shares follow it
-GPUS=(0 1 2)
+read -ra GPUS <<< "${GPUS:-0 1 2}"   # e.g. GPUS="1 2 3" when GPU 0 is taken
 N=${#GPUS[@]}
 
 gen_sharded () {  # $1=source  $2=outdir

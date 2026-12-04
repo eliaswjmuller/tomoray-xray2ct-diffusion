@@ -38,7 +38,7 @@ PRESETS = {
         subset_csv="clean_subset_with_tilt.csv", by_patient=True),   # matches the best VQGAN (clean+tilt)
     "internal": dict(
         root_dir="/home/user/Desktop/tomoray/datasets/brain_dataset/CTs",
-        subset_csv=None, by_patient=True),
+        subset_csv="internal_dedup.csv", by_patient=True),           # train/make_internal_split.py
 }
 
 

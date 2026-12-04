@@ -1,0 +1,75 @@
+name: diffusion_spine_w-300_1000_cond_5view_a0_120_3d_dim128
+diffusion: GaussianDiffusion
+denoising_fn: Unet3D
+
+
+# Spine conditional DDPM (CTSpine1K ROIs): train/train_ddpm.py dataset=spine_drr model=ddpm_spine
+# Standalone on purpose: inheriting ddpm.yaml would silently keep the brain checkpoint
+# and latent stats for any key left unset here.
+
+# Continuous AE on the spine ROIs ([-300,1000]), epoch 184 of
+# vqgan_runs/spine_ctspine1k__sp128x128x128. Round-trip on val: bone MAE 9.7 HU,
+# slope 0.995, PSNR 47 dB (train/eval_roundtrip.py).
+vqgan_ckpt: '/home/user/Desktop/tomoray/vqgan_runs/spine_ctspine1k__sp128x128x128/picked/e184_val0.0195.ckpt'
+
+seed: 1
+
+# Latent = 8 x 64^3 from 128^3 input, downsample [2,2,2].
+diffusion_img_size: 64      # h = w
+diffusion_depth_size: 64    # f
+diffusion_num_channels: 8
+
+# Latent standardization -> x0 ~ N(0,1), per channel (std spread 2.4x). Tied to
+# vqgan_ckpt above: re-measure with train/measure_latent_stats.py if it changes.
+latent_mean: [-1.1181, -0.3421, 0.2869, -1.1406, 0.9243, -1.2108, -0.2778, 0.2321]
+latent_std:  [0.7795, 0.8093, 0.5961, 1.2104, 0.5515, 0.4980, 0.6115, 0.6699]
+
+# Cone-beam geometry for Fusion. MUST match data/generate_drr_spine.py. C-arm-like:
+# the source 700 mm from the isocentre clears any torso, and the 512 mm detector
+# covers the 192 mm ROI in every view.
+fusion:
+  num_views: 5
+  total_deg: 120.0
+  start_deg: 0.0
+  endpoint: true            # -> [0,30,60,90,120] deg, medical requirement
+  sdd: 1200.0
+  sid: 700.0
+  det: 256
+  delx: 2.0
+  vol_spacing: 3.0          # latent voxel mm (2x the 1.5 mm lattice)
+  render_spacing: 1.5       # lattice mm the DRRs were rendered at (--spacing)
+  n_features: 128           # per view
+  aggregate: concat         # mean -> 128 cond channels; concat -> 5 x 128 = 640
+  supersample: 2            # 2^3 samples per 3 mm voxel; 1 = centre only
+  fp32: true                # Fusion outside bf16 autocast
+
+dim: 128                    # full_3d + cond_inject: 390M params
+dim_mults: [1, 2, 4, 8]
+full_3d: true               # 3x3x3 convs, depth 64->32->16->8, 3D attention at the bottleneck
+cond_inject: true           # F into every U-Net resolution via zero-init projections
+
+
+batch_size: 2               # per GPU; measured 42 GB (23 GB at 1, ~60 GB at 3)
+train_lr: 1e-4
+train_num_steps: 100000     # brain value; stop early on a flat val loss
+gradient_accumulate_every: 3   # eff. batch = 2 x 3 GPUs x 3 = 18, as brain
+max_grad_norm: 1.0
+ema_decay: 0.995
+amp: True                   # bf16 on Blackwell
+
+
+timesteps: 1000
+sampling_timesteps: 250
+loss_type: l2
+objective: pred_noise
+cond_scale: 2.0            # brain value, not tuned for spine
+
+
+results_folder: '/home/user/Desktop/tomoray/ddpm_runs'   # adjacent to vqgan_runs
+results_folder_postfix: 'diffusion_experiment'
+load_milestone: -1 
+save_and_sample_every: 1000
+
+num_workers: 10
+gpus: 0
+logger: tensorboard

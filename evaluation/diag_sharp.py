@@ -24,7 +24,7 @@ SS = (128, 128, 96)
 COHORT = sys.argv[3] if len(sys.argv) > 3 else "internal"
 if COHORT == "internal":
     NIFTI = "/home/user/Desktop/tomoray/datasets/brain_dataset/CTs"
-    SPLITF = "splits_all_bypatient.json"
+    SPLITF = "splits_internal_dedup_bypatient.json"
 else:
     NIFTI = "/home/user/Desktop/tomoray/datasets/Brain_RSNA_2019/brain_rsna_2019/nifti"
     SPLITF = "splits_clean_subset_with_tilt_bypatient.json"

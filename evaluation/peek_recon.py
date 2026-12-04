@@ -25,7 +25,7 @@ HU_LO, HU_HI = 0.0, 100.0
 SS = (128, 128, 96)
 NIFTI = "/home/user/Desktop/tomoray/datasets/brain_dataset/CTs"
 
-names = sorted(json.load(open(os.path.join(NIFTI, "splits_all_bypatient.json")))[SPLIT])
+names = sorted(json.load(open(os.path.join(NIFTI, "splits_internal_dedup_bypatient.json")))[SPLIT])
 take = np.linspace(0, len(names) - 1, N).astype(int)
 sel = [names[t] for t in take]
 

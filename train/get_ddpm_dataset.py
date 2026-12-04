@@ -48,6 +48,21 @@ class BrainDRRDataset(Dataset):
     def __len__(self):
         return len(self.paths)
 
+    def healthy(self):
+        """Per-sample healthy flag from labels.json (train/build_eval_manifest.py)."""
+        path = os.path.join(self.folder, "labels.json")
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"{path} missing: run train/build_eval_manifest.py")
+        with open(path) as f:
+            lab = json.load(f)
+        return [lab[os.path.basename(p)]["healthy"] for p in self.paths]
+
+    def stored(self, i, key):
+        """Extra pickle field kept out of the training batch (spine: 'mask' = vertebra
+        labels (D,H,W), 'geometry', 'proj_raw_range'); None when the pickle lacks it."""
+        with open(self.paths[i], "rb") as f:
+            return pickle.load(f).get(key)
+
     def __getitem__(self, i):
         with open(self.paths[i], "rb") as f:
             d = pickle.load(f)
@@ -141,7 +156,7 @@ def eval_cases(cfg, splits=("val",), healthy_only=True):
                     continue
                 seen.add(e["hash"])
                 out.append(dict(ds=d, i=i, src=d.source, name=os.path.basename(p),
-                                patient=e["patient"], healthy=e["healthy"]))
+                                patient=e["patient"], healthy=e["healthy"], split=sp))
     return out
 
 
@@ -174,15 +189,19 @@ def sample_weights(concat_ds, cfg):
 
     Uniform sampling over a 13738/436 concatenation gives the small cohort 3.1% of the
     gradient signal; if that cohort is the target domain, this is how you change it.
+
+    cfg.dataset.pathology_fraction maps a cohort to the share of ITS draws that are
+    pathological (labels.json); the cohort's overall share is unchanged.
     """
-    shares = cfg.dataset.get("sample_shares", None)
-    if not shares:
+    shares = cfg.dataset.get("sample_shares", None) or {}
+    patho = {str(k): float(v) for k, v in dict(cfg.dataset.get("pathology_fraction", None) or {}).items()}
+    if not shares and not patho:
         return None
     shares = {str(k): float(v) for k, v in dict(shares).items()}
     sizes = {getattr(d, "source", "?"): len(d) for d in concat_ds.datasets}
-    unknown = set(shares) - set(sizes)
+    unknown = (set(shares) | set(patho)) - set(sizes)
     if unknown:
-        raise ValueError(f"sample_shares names unknown cohorts {sorted(unknown)}; "
+        raise ValueError(f"sample_shares/pathology_fraction name unknown cohorts {sorted(unknown)}; "
                          f"available: {sorted(sizes)}")
     named = sum(shares.values())
     if named > 1.0 + 1e-9:
@@ -192,9 +211,26 @@ def sample_weights(concat_ds, cfg):
     for k in rest:
         shares[k] = (1.0 - named) * sizes[k] / rest_n if rest_n else 0.0
 
-    w = []
+    w, drawn_patho, labelled = [], 0.0, 0.0
     for d in concat_ds.datasets:
         src = getattr(d, "source", "?")
         n = len(d)
-        w.extend([shares[src] / n if n else 0.0] * n)
+        if src in patho and n:
+            h = d.healthy()
+            nh, npat = sum(h), n - sum(h)
+            if not nh or not npat:
+                raise ValueError(f"{src}: pathology_fraction needs both healthy and pathological samples")
+            p = patho[src]
+            w.extend([shares[src] * ((1 - p) / nh if x else p / npat) for x in h])
+        else:
+            w.extend([shares[src] / n if n else 0.0] * n)
+        if n and os.path.exists(os.path.join(d.folder, "labels.json")):
+            h = d.healthy()
+            drawn_patho += sum(wi for wi, x in zip(w[-n:], h) if not x)
+            labelled += shares[src]
+            print(f"  {src}: {shares[src]:.1%} of draws, pathological {100 * (n - sum(h)) / n:.0f}% of files "
+                  f"-> {100 * sum(wi for wi, x in zip(w[-n:], h) if not x) / shares[src]:.0f}% of its draws")
+    if labelled:
+        print(f"  pathological share of draws over labelled cohorts ({labelled:.0%} of draws): "
+              f"{drawn_patho / labelled:.1%}")
     return torch.as_tensor(w, dtype=torch.double)

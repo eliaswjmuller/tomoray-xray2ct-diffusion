@@ -21,3 +21,10 @@ hu_max: 100
 # DRR folder basenames: this key must follow it
 sample_shares:
   internal_w0_100_a0_120: 0.12
+
+# Share of a cohort's own draws that are pathological (labels.json), cohort share
+# unchanged. The test is healthy-only, so total pathology is capped at ~30% of draws:
+# internal stays natural (147/156 pathological -- capping it would replay its 9 healthy
+# scans), RSNA ICH+/unlabelled goes from ~40% to 21%: 0.88 x 0.21 + 0.12 x 0.94 = 0.30.
+pathology_fraction:
+  rsna_tilt_w0_100_a0_120: 0.21

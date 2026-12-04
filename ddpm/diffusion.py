@@ -1220,7 +1220,9 @@ class Trainer(object):
         self.ema.update_model_average(self.ema_fusion, fusion)
 
     def save(self, milestone):
-
+        """sample-{milestone}.pt keeps only the EMA pair (all evaluation and re-ranking
+        needs, ~1/4 of the full state); resume.pt, overwritten each time, keeps the
+        full state for resuming."""
         if not self.is_main:
             return
         
@@ -1229,6 +1231,7 @@ class Trainer(object):
 
         data = {
             'step': self.step,
+            'milestone': milestone,
             'model': unwrapped_model.state_dict(),
             'fusion': unwrapped_fusion.state_dict(),
             'ema': self.ema_model.state_dict(),
@@ -1238,13 +1241,21 @@ class Trainer(object):
         }
         path_cp = os.path.join(self.results_folder, 'checkpoints')
         os.makedirs(path_cp, exist_ok=True)
-        path = os.path.join(path_cp, f'sample-{milestone}.pt')
-        torch.save(data, path)
+        torch.save({k: data[k] for k in ('step', 'ema', 'ema_fusion')},
+                   os.path.join(path_cp, f'sample-{milestone}.pt'))
+        tmp = os.path.join(path_cp, 'resume.pt.tmp')
+        torch.save(data, tmp)
+        os.replace(tmp, os.path.join(path_cp, 'resume.pt'))   # never a half-written resume point
 
     def load(self, milestone, map_location=None):
-        if milestone == -1:
-            all_paths = os.listdir(os.path.join(self.results_folder, 'checkpoints'))
-            all_milestones = [int((p.split('.')[0]).split("-")[-1]) for p in all_paths if p.endswith('.pt')]
+        """-1: resume.pt (full state) if present, else the latest sample-*.pt. A slim
+        milestone has only the EMA pair: the live weights start from it, Adam cold."""
+        path_cp = os.path.join(self.results_folder, 'checkpoints')
+        if milestone == -1 and os.path.exists(os.path.join(path_cp, 'resume.pt')):
+            milestone = os.path.join(path_cp, 'resume.pt')
+        elif milestone == -1:
+            all_milestones = [int(p[len('sample-'):-len('.pt')]) for p in os.listdir(path_cp)
+                              if p.startswith('sample-') and p.endswith('.pt')]
             assert len(
                 all_milestones) > 0, 'need to have at least one milestone to load from latest checkpoint (milestone == -1)'
             milestone = max(all_milestones)
@@ -1268,8 +1279,10 @@ class Trainer(object):
         unwrapped_ema = unwrap(self.ema_model)
 
         # strict=True: a silent partial load looks exactly like a fresh divergence
-        unwrapped_model.load_state_dict(data['model'])
-        unwrapped_fusion.load_state_dict(data['fusion'])
+        if 'model' not in data:
+            print("slim milestone: live weights start from the EMA pair")
+        unwrapped_model.load_state_dict(data.get('model', data['ema']))
+        unwrapped_fusion.load_state_dict(data.get('fusion', data.get('ema_fusion')))
         unwrapped_ema.load_state_dict(data['ema'])
         if 'ema_fusion' in data:
             self.ema_fusion.load_state_dict(data['ema_fusion'])
@@ -1282,7 +1295,8 @@ class Trainer(object):
         else:
             print("WARNING: checkpoint has no optimizer state, Adam moments restart from zero")
 
-        self.scaler.load_state_dict(data['scaler'])
+        if 'scaler' in data:
+            self.scaler.load_state_dict(data['scaler'])
 
         print("checkpoint is successful loaded")
 

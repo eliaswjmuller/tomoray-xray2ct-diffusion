@@ -1,11 +1,46 @@
 import os
 import json
 import glob
+import pickle
 import random
 from collections import defaultdict
 
 import hydra
+import torch
+from torch.utils.data import ConcatDataset, Dataset, WeightedRandomSampler
 from data.verse_nifti import VerseDataset
+
+
+class DRRVolumeDataset(Dataset):
+    """Autoencoder view of rendered DRR pickles: just the stored target, so the AE
+    trains on exactly what the DDPM reconstructs (spine ROIs exist nowhere else).
+    Train adds a left-right flip; z-shifts come from the overlapping ROIs."""
+
+    def __init__(self, folder, names, train=False):
+        self.paths = [os.path.join(folder, n) for n in names]
+        self.train = train
+
+    def __len__(self):
+        return len(self.paths)
+
+    def __getitem__(self, i):
+        with open(self.paths[i], "rb") as f:
+            img = torch.from_numpy(pickle.load(f)["image"]).float()    # (1,D,H,W) in [-1,1]
+        if self.train and torch.rand(()) < 0.5:
+            img = img.flip(-1)
+        return {"image": img}
+
+
+def drr_volume_datasets(cfg):
+    tr, va, te = [], [], []
+    for fol in cfg.dataset.folders:
+        fol = hydra.utils.to_absolute_path(fol)
+        with open(os.path.join(fol, "splits.json")) as f:
+            sp = json.load(f)
+        tr.append(DRRVolumeDataset(fol, sp["train"], train=True))
+        va.append(DRRVolumeDataset(fol, sp["val"]))
+        te.append(DRRVolumeDataset(fol, sp.get("test", [])))
+    return ConcatDataset(tr), ConcatDataset(va), ConcatDataset(te)
 
 
 def _uid(rel):
@@ -107,6 +142,8 @@ def resolve_splits(root_dir, subset_csv=None, by_patient=False, seed=1,
 
 
 def get_dataset(cfg):
+    if "folders" in cfg.dataset:      # rendered DRR pickles instead of a nifti tree
+        return drr_volume_datasets(cfg)
     root_dir = hydra.utils.to_absolute_path(cfg.dataset.root_dir)
     spatial_size = tuple(int(s) for s in cfg.dataset.spatial_size)
     splits = resolve_splits(
@@ -124,4 +161,27 @@ def get_dataset(cfg):
                             hu_min=float(cfg.dataset.get('hu_min', -300.0)),
                             hu_max=float(cfg.dataset.get('hu_max', 1000.0)))
 
-    return make(splits["train"], "train"), make(splits["val"], "val"), make(splits.get("test", []), "test")
+    train = make(splits["train"], "train")
+    rp = cfg.dataset.get("replay", None)
+    if rp:
+        # replay cohort (train split only): keeps the encoder general while fine-tuning
+        # on a small cohort; val/test stay the fine-tune cohort's
+        rsp = resolve_splits(rp.root_dir, subset_csv=rp.get("subset_csv", None), by_patient=True,
+                             seed=int(cfg.model.seed))
+        rtrain = VerseDataset(root_dir=rp.root_dir, split="train", spatial_size=spatial_size,
+                              data_list=rsp["train"], hu_min=float(cfg.dataset.get('hu_min', -300.0)),
+                              hu_max=float(cfg.dataset.get('hu_max', 1000.0)))
+        train = ConcatDataset([train, rtrain])
+    return train, make(splits["val"], "val"), make(splits.get("test", []), "test")
+
+
+def train_sampler(train, cfg):
+    """WeightedRandomSampler giving the replay cohort cfg.dataset.replay.share of the
+    draws, epochs of replay.epoch_samples; None without replay."""
+    rp = cfg.dataset.get("replay", None)
+    if not rp:
+        return None
+    own, rep = (len(d) for d in train.datasets)
+    share = float(rp.share)
+    w = torch.cat([torch.full((own,), (1 - share) / own), torch.full((rep,), share / rep)])
+    return WeightedRandomSampler(w.double(), num_samples=int(rp.epoch_samples), replacement=True)

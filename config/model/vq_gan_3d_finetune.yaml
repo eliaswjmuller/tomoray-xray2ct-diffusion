@@ -12,10 +12,10 @@ default_root_dir_postfix: ''
 resume_from_checkpoint:     # leave null; fine-tuning uses finetune_from (weights only)
 finetune_from: ???            # RSNA pretrain with the same bottleneck (vq_gan_3d_brain)
 max_steps: -1
-max_epochs: 100
+max_epochs: 100            # x 333 batches (replay epoch_samples 4000 / 12) > warmup + decay
 precision: bf16-mixed
 gradient_clip_val: 1.0
-save_every_n_steps: 2000
+save_every_n_steps: 4000      # global steps (2 per batch): a periodic ckpt every 2000 batches
 check_val_every_n_epoch: 1
 
 bottleneck: continuous      # continuous | fsq | vq (vq = checkpoints before 2026-10)
@@ -25,6 +25,9 @@ embedding_dim: 8
 n_codes: 4096               # vq only (and restart_thres, no_random_restart)
 n_hiddens: 16
 lr: 1e-5                    # lower than pretrain (3e-5) to adapt without forgetting
+lr_warmup_steps: 500        # batches; Adam restarts cold from finetune_from
+lr_decay_steps: 30000       # batches of cosine decay after warmup, to lr_min_ratio x lr
+lr_min_ratio: 0.1
 downsample: [2, 2, 2]
 disc_channels: 64
 disc_layers: 3

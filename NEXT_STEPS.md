@@ -57,6 +57,11 @@ Pipeline fixes folded in before the first render (2026-10-13 architecture pass):
 - Not done, needs a decision: physical voxel spacing instead of stretching each scan
   to the box, and a direct-supervision head on the fused volume (item 19).
 
+0. **Internal re-split (done 2026-10-13).** `train/make_internal_split.py`: one file per
+   unique scan, CT-BRAIN dropped, by patient: 30 healthy test, 10 healthy val, 156 train.
+   `brain_internal.yaml` and the DRR preset read it (`internal_dedup.csv`).
+   DDPM mix (`brain_drr.yaml`): internal 12% of draws at its natural mix (94% pathology),
+   RSNA pathology capped at 21% of RSNA draws, so ~30% of all draws are pathological.
 1. **Render DRRs.** No VQGAN is needed: `RENDER_ONLY=1 bash run_ddpm_brain.sh`. This
    writes `drr_brain/*_w0_100_a0_120` and their eval manifests, at ~2× the disk of the
    `_w0_80` sets.
@@ -68,8 +73,8 @@ Pipeline fixes folded in before the first render (2026-10-13 architecture pass):
    ```bash
    bash run_vqgan.sh dataset.subset_csv=clean_subset_with_tilt.csv \
      dataset.name=rsna_w0_100_cont_h16                               # RSNA, from scratch, = DRR subset
-   bash run_finetune.sh dataset.name=internal_w0_100_cont \
-     model.finetune_from=<rsna best ckpt> model.max_epochs=800
+   bash run_finetune.sh dataset.name=internal_w0_100_cont_replay \
+     model.finetune_from=<rsna best ckpt>
    ```
    Select with `python train/eval_vqgan_window.py +hu_min=0 +hu_max=100 +n_cases=38
    model.vqgan_ckpt=<ckpt>` at `+latent_noise=0` and `0.1`. Run the old VQ `best-561`
@@ -80,12 +85,22 @@ Pipeline fixes folded in before the first render (2026-10-13 architecture pass):
      step but has no codebook to collapse. `model.bottleneck=vq` is the old recipe, now
      with fp32 code assignment.
    - Stop on an observed plateau, not on the epoch count (`LESSONS.md`).
+   - Fine-tune: 50% RSNA replay (156 internal scans; the DDPM is 88% RSNA), warmup +
+     cosine LR. Select on internal val core MAE with RSNA val ≤ ~15% worse; test once.
 3. **Fill in `ddpm.yaml`.** Set `vqgan_ckpt`, then run
    `python train/measure_latent_stats.py +n_vols=48 model.vqgan_ckpt=<ckpt>` and paste
    the stats: the per-channel lists if the channel stds spread by more than ~2×.
 4. **Train.** `bash run_ddpm_brain.sh`. The DRRs already exist, so this goes straight to
    training under the new run name.
 5. **Re-run Stage 0** on the new model before resuming Phase 0.
+
+## Measured state, w0_100 / 0–120° run (Stage 0, m99, 2026-11-09)
+
+Internal test (n=30 healthy, scored once): CORE MAE 10.64, slope 0.430, resid 13.76;
+ens3 8.55 / resid 11.56; swap margin +36.7% ± 4.9; X-ray-specific slope +0.275 ± 0.113.
+RSNA (n=40): 11.03 / 0.386 / 10.12, X-ray-specific slope ≈ 0. Same slope as m85 below,
+even though the AE ceiling fell from 3.75 to 1.36 HU, so the AE is not the bottleneck.
+Slope plateaued by ~m80. Full report: `~/Desktop/tomoray/TomoRay_w0_100_a0_120_m99_2026-11-11/`.
 
 ## Measured state (Stage 0, 2026-10-10)
 
@@ -289,7 +304,7 @@ encoder capacity.
 - **Bias-subtract and call it a win.** It is the slope intercept, not information.
 - **Average latents before snapping.** Ensemble in image space only.
 - **Treat input-view re-projection error as data consistency.** Validate on a held-out view.
-- **Delete milestones 70–99.** They are needed for re-ranking.
+- **Delete the kept checkpoints:** w0_100 `sample-99` + `resume.pt`, w0_80 `sample-85`, AE `best-91` / `best-195`, VQ `best-561`, wide `stdlatent-149`. Everything else was pruned 2026-11-11.
 
 ## Open question for the paper
 

@@ -51,11 +51,22 @@ def band_stats(real_hu, gen_hu, lo=BRAIN_LO, hi=BRAIN_HI, win=None, sat_tol=1e-3
     silently degenerates into a whole-volume metric.
     """
     real_hu = np.asarray(real_hu, np.float64)
-    gen_hu = np.asarray(gen_hu, np.float64)
     m = (real_hu >= lo) & (real_hu <= hi)
     if win is not None:
         tol = sat_tol * (win[1] - win[0])
         m &= (real_hu > win[0] + tol) & (real_hu < win[1] - tol)
+    return region_stats(real_hu, gen_hu, m)
+
+
+def region_stats(real_hu, gen_hu, m):
+    """The same decomposition over an explicit voxel mask, e.g. the vertebra labels.
+
+    An anatomical mask does not select on intensity, so saturated voxels stay in:
+    cortical bone above the window edge is part of the structure being scored.
+    """
+    real_hu = np.asarray(real_hu, np.float64)
+    gen_hu = np.asarray(gen_hu, np.float64)
+    m = np.asarray(m, bool)
     n = int(m.sum())
     if n < 100:
         return dict(n=n, frac=float(m.mean()), mae=np.nan, slope=np.nan,
@@ -67,6 +78,29 @@ def band_stats(real_hu, gen_hu, lo=BRAIN_LO, hi=BRAIN_HI, win=None, sat_tol=1e-3
     resid = float(np.std(g - (slope * r + bias))) if np.isfinite(slope) else np.nan
     return dict(n=n, frac=float(m.mean()), mae=float(np.abs(g - r).mean()),
                 slope=slope, bias=bias, resid=resid)
+
+
+RIM_MM = 6.0        # shell outside the vertebra masks; reporting granularity, not tuned
+
+
+def spine_stats(real_hu, gen_hu, labels, spacing, rim_mm=RIM_MM):
+    """Bone-focused spine metrics from the stored vertebra labels (0 = background).
+
+    bone  decomposition inside the vertebrae: is the bone there, at the right density
+    rim   MAE in the shell just outside them: a shifted or blurred vertebra shows up
+          here as bone where soft tissue belongs, which the inside alone cannot see
+    """
+    from scipy.ndimage import distance_transform_edt
+    bone = np.asarray(labels) > 0
+    out = {f"bone_{k}": v for k, v in region_stats(real_hu, gen_hu, bone).items()}
+    if bone.any():
+        rim = ~bone & (distance_transform_edt(~bone) * spacing <= rim_mm)
+        out["rim_mae"] = region_stats(real_hu, gen_hu, rim)["mae"]
+    else:
+        out["rim_mae"] = np.nan
+    d = np.asarray(gen_hu, np.float64) - np.asarray(real_hu, np.float64)
+    out["vol_hu"] = float(np.abs(d).mean())
+    return out
 
 
 def hu_profile(real_hu, gen_hu, edges=(-1000, -300, -100, 0, 20, 40, 60, 80, 100,

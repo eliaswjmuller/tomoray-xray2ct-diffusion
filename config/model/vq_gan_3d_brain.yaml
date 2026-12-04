@@ -12,7 +12,7 @@ max_steps: -1
 max_epochs: 300
 precision: bf16-mixed       # bf16 mixed precision (no loss scaler needed)
 gradient_clip_val: 1.0
-save_every_n_steps: 5000
+save_every_n_steps: 25000     # periodic ckpts ~every 11 epochs (228 MB each); best-k + last cover selection
 check_val_every_n_epoch: 1
 
 bottleneck: continuous      # continuous | fsq | vq (vq = checkpoints before 2026-10)

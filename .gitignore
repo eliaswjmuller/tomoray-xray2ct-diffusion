@@ -10,3 +10,15 @@ check.ipynb
 HEADROOM.md
 LESSONS.md
 PAPER_BRIEF.md
+
+# graphify / Claude Code tooling
+graphify-out/
+.claude/
+CLAUDE.md
+
+# OS / editor / Python junk
+.DS_Store
+*.py[cod]
+.ipynb_checkpoints/
+.vscode/
+.idea/

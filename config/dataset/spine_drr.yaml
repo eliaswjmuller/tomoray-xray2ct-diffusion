@@ -1,0 +1,15 @@
+name: spine_ctspine1k
+# Spine-centred ROIs with whole-body cone-beam DRRs, from data/generate_drr_spine.py.
+# CTSpine1K only (public); 128^3 at 1.5 mm = 192 mm, 5 views 0-120 deg.
+# One folder feeds both stages: the autoencoder reads the stored targets, the DDPM
+# the targets + X-rays. Splits are per scan, taken from the original spine model.
+folders:
+  - /home/user/Desktop/tomoray/datasets/spine_drr/ctspine1k_roi192_w-300_1000_a0_120
+root_dir: /home/user/Desktop/tomoray/datasets/spine_drr/ctspine1k_roi192_w-300_1000_a0_120   # run_info only
+
+image_channels: 1
+spatial_size: [128, 128, 128]
+
+# full window; authoritative value is each pickle's geometry.hu_window (verified at load)
+hu_min: -300
+hu_max: 1000

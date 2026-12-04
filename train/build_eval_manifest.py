@@ -6,6 +6,11 @@ Why: the internal folder stores byte-identical copies of one scan under several 
 tags (NORM/HEM/SDH/USZ), so per-file evaluation double-counts and idx+1 donors can be
 the same scan.
 
+Also writes labels.json (patient, healthy) for every split, train included: what
+get_ddpm_dataset.sample_weights uses to cap the pathology share of training draws.
+Internal labels come from internal_dedup.csv (train/make_internal_split.py), which keeps
+one untagged file per scan -- its own filename no longer carries the NORM tag.
+
   python train/build_eval_manifest.py --folder <drr_dir> --kind internal
   python train/build_eval_manifest.py --folder <drr_dir> --kind rsna --rsna_root <dir>
 """
@@ -14,13 +19,8 @@ import hashlib
 import json
 import os
 import pickle
-import re
-from collections import defaultdict
 
 import numpy as np
-
-TAG = re.compile(r"_\d+_(NORM|HEM|SDH|USZ|NATIV)_")
-
 
 def image_hash(path):
     with open(path, "rb") as f:
@@ -28,19 +28,19 @@ def image_hash(path):
     return hashlib.sha1(np.ascontiguousarray(img).tobytes()).hexdigest()[:16]
 
 
-def internal_meta(names, hashes):
-    # healthy = every copy of the scan is untagged or NORM, and at least one is NORM
-    tags = defaultdict(set)
-    for n in names:
-        m = TAG.search(n)
-        tags[hashes[n]].add(m.group(1) if m else "base")
+def internal_meta(names, internal_root):
+    # healthy = every copy of the scan is untagged or NORM, and at least one is NORM;
+    # make_internal_split.py resolved that over the copies and wrote it to the csv
+    import pandas as pd
+    csv = pd.read_csv(os.path.join(internal_root, "internal_dedup.csv"), dtype=str).set_index("series_uid")
     out = {}
     for n in names:
-        t = tags[hashes[n]]
-        external = n.startswith("CT-BRAIN")       # public tumour/stroke set, not internal
-        out[n] = dict(patient=n.split("_")[0] if not external else n.rsplit(".", 1)[0],
-                      healthy=(not external) and "NORM" in t and t <= {"NORM", "base"},
-                      tags=sorted(t))
+        s = n[:-len(".pickle")] if n.endswith(".pickle") else n
+        if s not in csv.index:                    # duplicate copy or CT-BRAIN: not in the split
+            out[n] = dict(patient=s, healthy=False, tags=["excluded"])
+            continue
+        r = csv.loc[s]
+        out[n] = dict(patient=str(r.patient_id), healthy=r.healthy == "1", tags=r.tags.split("|"))
     return out
 
 
@@ -76,17 +76,27 @@ def main():
     ap.add_argument("--kind", choices=["internal", "rsna"], required=True)
     ap.add_argument("--rsna_root", default=os.path.expanduser(
         "~/Desktop/tomoray/datasets/Brain_RSNA_2019/brain_rsna_2019"))
+    ap.add_argument("--internal_root", default=os.path.expanduser(
+        "~/Desktop/tomoray/datasets/brain_dataset/CTs"))
     ap.add_argument("--splits", nargs="+", default=["val", "test"])
     a = ap.parse_args()
 
     with open(os.path.join(a.folder, "splits.json")) as f:
         sp = json.load(f)
-    split_of = {os.path.basename(n): s for s in a.splits for n in sp.get(s, [])}
-    names = [n for n in split_of if os.path.exists(os.path.join(a.folder, n))]
+    split_all = {os.path.basename(n): s for s in ("train", "val", "test") for n in sp.get(s, [])}
+    split_all = {n: s for n, s in split_all.items() if os.path.exists(os.path.join(a.folder, n))}
+    meta = (internal_meta(list(split_all), a.internal_root) if a.kind == "internal"
+            else rsna_meta(list(split_all), a.rsna_root))
+    with open(os.path.join(a.folder, "labels.json"), "w") as f:
+        json.dump({n: dict(split=s, **meta[n]) for n, s in split_all.items()}, f)
+    for s in ("train", "val", "test"):
+        ns = [n for n, t in split_all.items() if t == s]
+        print(f"  labels {s}: {len(ns)} files, {sum(meta[n]['healthy'] for n in ns)} healthy")
+
+    split_of = {n: s for n, s in split_all.items() if s in a.splits}
+    names = list(split_of)
     print(f"hashing {len(names)} pickles ({', '.join(a.splits)})")
     hashes = {n: image_hash(os.path.join(a.folder, n)) for n in names}
-
-    meta = internal_meta(names, hashes) if a.kind == "internal" else rsna_meta(names, a.rsna_root)
     entries = {n: dict(split=split_of[n], hash=hashes[n], **meta[n]) for n in names}
 
     uniq = {e["hash"]: e for e in entries.values()}

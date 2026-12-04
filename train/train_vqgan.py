@@ -22,7 +22,7 @@ from torch.utils.data import DataLoader
 from omegaconf import DictConfig, OmegaConf, open_dict
 
 from vq_gan_3d.model.vqgan import VQGAN
-from train.get_vqgan_dataset import get_dataset
+from train.get_vqgan_dataset import get_dataset, train_sampler
 
 # PyTorch 2.6 flipped torch.load's weights_only default to True. Lightning's resume path
 # (trainer.fit(ckpt_path=...)) calls torch.load internally, so the flag cannot be passed
@@ -58,10 +58,12 @@ def run(cfg: DictConfig):
     pl.seed_everything(cfg.model.seed, workers=True)
 
     train_dataset, val_dataset, _ = get_dataset(cfg)
-    print(f"train={len(train_dataset)}  val={len(val_dataset)}")
+    sampler = train_sampler(train_dataset, cfg)
+    print(f"train={len(train_dataset)}  val={len(val_dataset)}"
+          + (f"  replay share {cfg.dataset.replay.share}, {len(sampler)} draws/epoch" if sampler else ""))
 
     train_dataloader = DataLoader(
-        train_dataset, batch_size=cfg.model.batch_size, shuffle=True,
+        train_dataset, batch_size=cfg.model.batch_size, shuffle=sampler is None, sampler=sampler,
         num_workers=cfg.model.num_workers, pin_memory=True, drop_last=True,
         persistent_workers=cfg.model.num_workers > 0)
     val_dataloader = DataLoader(
