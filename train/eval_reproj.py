@@ -1,5 +1,6 @@
 """Re-projection consistency + conditioning ablation: cfgS guided, cfg0.0 prior only, swapS another patient's DRRs.
-Per sample: HU band / CORE statistics, re-projection error, whole-volume PSNR, SSIM and LPIPS.
+Per sample: HU band / CORE statistics, re-projection error against the re-rendered real volume,
+whole-volume PSNR, SSIM and LPIPS.
 
 Overrides: +milestone=85 +n_cases=8 +seeds=[0,1,2] +splits=[val,test] +healthy_only=true +cfgs=[0.0,2.0] +swap_cfg=2.0
            +dpm_steps=250 +tag=name +outdir=dir +shard=0 +n_shards=3 +summarize='dir/eval_tag_s*.csv'
@@ -69,23 +70,22 @@ def run(cfg: DictConfig):
     def reproject(vol_1cdhw, angles):
         dens = ((vol_1cdhw[0, 0] + 1.0) / 2.0).clamp(0, 1)
         # render_spacing: CT voxel mm, not the latent vol_spacing
-        p, _, _ = render_views(dens, float(fz.render_spacing), angles,
-                               fz.sdd, fz.sid, fz.det, fz.delx, device)
-        return torch.from_numpy(p)                        # (V,det,det) in [0,1]
+        p, lo, hi = render_views(dens, float(fz.render_spacing), angles,
+                                 fz.sdd, fz.sid, fz.det, fz.delx, device)
+        return torch.from_numpy(p) * (hi - lo) + lo       # (V,det,det), normalisation undone
 
     conds = [(f"cfg{s:.1f}", s, False) for s in cfgs] + [(f"swap{swap_cfg:.1f}", swap_cfg, True)]
-    rows, floor = [], []
+    rows = []
 
     for ci, (c, dn) in enumerate(cases):
         it = c["ds"][c["i"]]
         img = it["image"].unsqueeze(0).to(device)
         # python floats: np.float64 makes diffdrr build a double tensor
         angles_np = it["angles"].numpy().tolist()
-        p_in = it["projections"][:, 0].float()             # (V,det,det) stored, [0,1]
 
-        # floor: re-render the real volume
-        f = (reproject(img.cpu(), angles_np) - p_in).abs().mean().item()
-        floor.append(f)
+        # reference: the re-rendered real volume; its range scales the error
+        p_ref = reproject(img.cpu(), angles_np)
+        p_rng = (p_ref.max() - p_ref.min()).item()
 
         real_hu = to_hu(img[0, 0].cpu().numpy(), *win)
 
@@ -100,7 +100,7 @@ def run(cfg: DictConfig):
                 case=c["name"], patient=c["patient"], src=c["src"], split=c["split"],
                 donor=dn["patient"], seed=seed, cond=name, cfg=cs,
                 vol_mae=(g.to(device) - img).abs().mean().item(),
-                reproj=(reproject(g.cpu(), angles_np) - p_in).abs().mean().item(),
+                reproj=(reproject(g.cpu(), angles_np) - p_ref).abs().mean().item() / p_rng,
                 band_mae=st["mae"], band_slope=st["slope"], band_bias=st["bias"],
                 band_resid=st["resid"], core_mae=sc["mae"], core_slope=sc["slope"],
                 core_bias=sc["bias"], core_resid=sc["resid"],
@@ -108,7 +108,7 @@ def run(cfg: DictConfig):
                 lpips=lpips_3d(lpips_net, g.to(device), img)))
             return sc["mae"]
 
-        line = [f"[{ci+1}/{len(cases)}] {c['src']:<10} {c['patient'][:12]:<12} floor={f:.4f}"]
+        line = [f"[{ci+1}/{len(cases)}] {c['src']:<10} {c['patient'][:12]:<12}"]
         for name, cs, swap in conds:
             core, gens = [], []
             for seed in seeds:
@@ -127,8 +127,7 @@ def run(cfg: DictConfig):
     csv = os.path.join(outdir, f"eval_{tag}.csv")
     df.to_csv(csv, index=False)
 
-    summarize(df, header=f"step={step}  {steps} steps  seeds={seeds}  "
-                         f"reproj floor {np.mean(floor):.4f}  -> {csv}")
+    summarize(df, header=f"step={step}  {steps} steps  seeds={seeds}  -> {csv}")
 
 
 def summarize(df, header=""):
